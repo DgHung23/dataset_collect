@@ -12,6 +12,9 @@ services:
       - "${PORT:-8500}:8000"
     volumes:
       - ./data:/app/data
+      # use the host's time zone (timestamps, schedules, daily time windows)
+      - /etc/localtime:/etc/localtime:ro
+      - /etc/timezone:/etc/timezone:ro
       # whole /dev so unplugged / re-plugged USB devices re-appear inside the container
       - /dev:/dev
       - /run/udev:/run/udev:ro

@@ -55,6 +55,7 @@ def atomic_write_bytes(path: Path, data: bytes, fsync: bool = True) -> None:
             f.flush()
             if fsync:
                 os.fsync(f.fileno())
+        os.chmod(tmp, 0o644)  # mkstemp creates 0600; datasets should be readable by the group
         os.replace(tmp, path)
         own(path)
     except BaseException:
