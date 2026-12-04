@@ -23,10 +23,11 @@ from .devices.manager import DeviceManager
 from .devices.rgb import list_video_devices
 from .notifier import notifier
 from .recorder import MANIFEST_COLS, Recorder, SessionError
-from .util import dir_size_bytes, disk_free_gb, mkdirs, now_iso
+from .util import dir_size_bytes, disk_free_gb, mkdirs, now_iso, own_tree
 
 # ------------------------------------------------------------------ logging
 mkdirs(config.LOG_DIR)
+own_tree(config.LOG_DIR)
 _fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s")
 _fh = logging.handlers.RotatingFileHandler(config.LOG_DIR / "app.log", maxBytes=5_000_000, backupCount=5, encoding="utf-8")
 _fh.setFormatter(_fmt)
@@ -44,6 +45,9 @@ recorder = Recorder(devices)
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     log.info("starting (simulate=%s, data=%s)", config.SIMULATE, config.DATA_DIR)
+    mkdirs(config.CACHE_DIR / "uti120")
+    own_tree(config.CACHE_DIR)
+    own_tree(config.LOG_DIR)
     devices.start()
     recorder.load_existing()
     notifier.notify("Service started",

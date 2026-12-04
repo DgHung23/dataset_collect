@@ -28,6 +28,16 @@ def own(path: Path | str) -> None:
             pass
 
 
+def own_tree(path: Path | str) -> None:
+    """Hand a whole directory tree to PUID/PGID (fixes files made by third-party code)."""
+    if not _CHOWN or not os.path.exists(path):
+        return
+    own(path)
+    for root, dirs, files in os.walk(path):
+        for n in dirs + files:
+            own(os.path.join(root, n))
+
+
 def mkdirs(path: Path) -> Path:
     """mkdir -p that also hands every created directory to PUID/PGID."""
     path = Path(path)

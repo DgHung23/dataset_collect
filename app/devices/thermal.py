@@ -16,6 +16,7 @@ import numpy as np
 
 from .. import config
 from .base import DeviceError, DeviceWorker
+from ..util import own_tree
 from .rgb import orient
 
 log = logging.getLogger(__name__)
@@ -82,6 +83,7 @@ class ThermalWorker(DeviceWorker):
                         log.warning("[thermal] calibration %d parse failed: %s", rid, e)
             if raw:
                 save_calibration_cache(serial, raw.get(0), raw.get(1))
+                own_tree(config.CACHE_DIR)
         self.calibrated = bool(pkgs.get(0))
         if self.calibrated:
             self.proc.set_calibration_packages(pkgs.get(0), pkgs.get(1))
