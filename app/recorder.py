@@ -666,6 +666,7 @@ class _StreamWriter:
         self._seg_frame = 0
         self._chunk: list[tuple[float, np.ndarray, np.ndarray]] = []
         self._chunk_start = 0.0
+        self._logs: dict[str, _CsvLog] = {}
 
     def start(self) -> None:
         self._t.start()
@@ -691,6 +692,9 @@ class _StreamWriter:
         finally:
             self._close_segment()
             self._flush_chunk()
+            for lg in self._logs.values():
+                lg.close()
+            self._logs.clear()
 
     def _run(self) -> None:
         w = self.s.dev[self.src]
@@ -798,11 +802,47 @@ class _StreamWriter:
         return self._chunk_no
 
     def _index_row(self, ts: float, file: str, pos: str, chunk_file: bool = False) -> None:
-        cols = ["timestamp", "unix_ts", "file", "frame_in_file"]
         name = "thermal_frames.csv" if (self.src == "thermal" and chunk_file) else \
             ("thermal_color_video.csv" if self.src == "thermal" else "rgb_frames.csv")
-        self.s._append_csv(self.s.path / "stream" / name, cols,
-                           {"timestamp": now_iso(ts), "unix_ts": f"{ts:.3f}", "file": file, "frame_in_file": pos})
+        lg = self._logs.get(name)
+        if lg is None:
+            lg = self._logs[name] = _CsvLog(self.s.path / "stream" / name,
+                                            ["timestamp", "unix_ts", "file", "frame_in_file"])
+        lg.write({"timestamp": now_iso(ts), "unix_ts": f"{ts:.3f}", "file": file, "frame_in_file": pos})
+
+
+class _CsvLog:
+    """Append-only CSV kept open; flushed every second, fsynced every 5 s and on close.
+
+    Used for per-frame stream indices, where an fsync per row would cap the FPS.
+    """
+
+    def __init__(self, path: Path, cols: list[str]) -> None:
+        new = not path.exists() or path.stat().st_size == 0
+        self.f = open(path, "a", newline="", encoding="utf-8")
+        if new:
+            own(path)
+        self.w = csv.DictWriter(self.f, fieldnames=cols, extrasaction="ignore")
+        if new:
+            self.w.writeheader()
+        self._flush_t = self._sync_t = time.monotonic()
+
+    def write(self, row: dict) -> None:
+        self.w.writerow(row)
+        now = time.monotonic()
+        if now - self._flush_t >= 1.0:
+            self.f.flush()
+            self._flush_t = now
+            if now - self._sync_t >= 5.0:
+                os.fsync(self.f.fileno())
+                self._sync_t = now
+
+    def close(self) -> None:
+        try:
+            self.f.flush()
+            os.fsync(self.f.fileno())
+        finally:
+            self.f.close()
 
 
 def _npy_bytes(arr: np.ndarray) -> bytes:
