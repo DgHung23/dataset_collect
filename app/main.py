@@ -11,6 +11,7 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import numpy as np
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -40,6 +41,8 @@ log = logging.getLogger("app")
 STATIC = Path(__file__).resolve().parent / "static"
 devices = DeviceManager()
 recorder = Recorder(devices)
+# thermal alarms (and similar device events) also go to the events.log of running sessions
+devices.event_sinks.append(lambda msg, level: [s.event(msg, level) for s in recorder.active()])
 
 
 @asynccontextmanager
@@ -114,6 +117,7 @@ def status():
                  "min_free_gb": config.settings.get("storage").get("min_free_gb")},
         "sessions": [s.summary() for s in recorder.active()],
         "mail_configured": notifier.configured(),
+        "thermal_alarm": devices.alarm,
     }
 
 
@@ -124,6 +128,30 @@ def env_history(minutes: float = 60):
     hist = getattr(w, "history", [])
     cut = time.time() - minutes * 60
     return [{"ts": t, "t": a, "h": b} for (t, a, b) in list(hist) if t >= cut]
+
+
+@app.get("/api/thermal/history")
+def thermal_history(minutes: float = 60):
+    """[[ts, center, max, min, mean, roi_mean], ...] sampled every 2 s (24 h kept)."""
+    minutes = min(max(minutes, 1), 1440)
+    cut = time.time() - minutes * 60
+    rows = [r for r in list(devices.thermal_history) if r[0] >= cut]
+    step = max(1, len(rows) // 1500)
+    return rows[::step]
+
+
+@app.get("/api/thermal/temps")
+def thermal_temps():
+    """Latest displayed temperature map as int16 little-endian, value = round(°C * 50)."""
+    got = devices.thermal_temps()
+    if got is None:
+        raise HTTPException(503, "no thermal frame")
+    seq, temp = got
+    data = np.clip(np.round(temp * 50.0), -32768, 32767).astype("<i2").tobytes()
+    h, w = temp.shape
+    return Response(data, media_type="application/octet-stream",
+                    headers={"X-Width": str(w), "X-Height": str(h), "X-Scale": "50", "X-Seq": str(seq),
+                             "Cache-Control": "no-store"})
 
 
 # ------------------------------------------------------------------ devices

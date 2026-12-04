@@ -90,7 +90,11 @@ class ThermalFilter:
 
 
 def colorize(temp: np.ndarray, cfg: dict) -> tuple[np.ndarray, float, float]:
-    """Palette image from °C. Fixed range keeps colors comparable over time."""
+    """Palette image from °C. Fixed range keeps colors comparable over time.
+
+    Brightness / contrast use the camera's native formula (Ghidra, libImageProc):
+    out = (v - mean) * contrast / 128 + mean + brightness * 5
+    """
     from ..vendor.uti120.palettes import apply_palette
     if cfg.get("color_mode", "auto") == "fixed":
         lo, hi = float(cfg.get("color_min", 15)), float(cfg.get("color_max", 40))
@@ -99,5 +103,45 @@ def colorize(temp: np.ndarray, cfg: dict) -> tuple[np.ndarray, float, float]:
     if hi - lo < 0.5:
         mid = (hi + lo) / 2
         lo, hi = mid - 0.25, mid + 0.25
-    norm = np.clip((temp - lo) / (hi - lo) * 255.0, 0, 255).astype(np.uint8)
-    return apply_palette(norm, int(cfg.get("palette", 5))), lo, hi
+    norm = np.clip((temp - lo) / (hi - lo) * 255.0, 0, 255)
+    b, c = int(cfg.get("brightness", 0)), int(cfg.get("contrast", 128))
+    if b or c != 128:
+        mean = float(norm.mean())
+        norm = np.clip((norm - mean) * (c / 128.0) + mean + b * 5, 0, 255)
+    return apply_palette(norm.astype(np.uint8), int(cfg.get("palette", 5))), lo, hi
+
+
+def _px(p, shape) -> tuple[int, int]:
+    h, w = shape
+    return min(w - 1, max(0, int(p[0] * w))), min(h - 1, max(0, int(p[1] * h)))
+
+
+def roi_box(roi, shape) -> tuple[int, int, int, int] | None:
+    """Normalised [x0, y0, x1, y1] -> pixel box (x0, y0, x1, y1), exclusive end, at least 1 px."""
+    if not roi:
+        return None
+    h, w = shape
+    x0, y0 = int(roi[0] * w), int(roi[1] * h)
+    x1, y1 = max(x0 + 1, int(round(roi[2] * w))), max(y0 + 1, int(round(roi[3] * h)))
+    return min(x0, w - 1), min(y0, h - 1), min(x1, w), min(y1, h)
+
+
+def measure(temp: np.ndarray, cfg: dict) -> dict:
+    """Probe point and ROI temperatures on the displayed (oriented) °C map."""
+    out: dict = {}
+    probes = cfg.get("probes") or []
+    if probes:
+        vals = []
+        for p in probes:
+            x, y = _px(p, temp.shape)
+            vals.append(round(float(temp[y, x]), 2))
+        out["probes_c"] = vals
+    box = roi_box(cfg.get("roi"), temp.shape)
+    if box:
+        x0, y0, x1, y1 = box
+        r = temp[y0:y1, x0:x1]
+        if r.size:
+            out["roi"] = {"mean_c": round(float(r.mean()), 2), "min_c": round(float(r.min()), 2),
+                          "max_c": round(float(r.max()), 2), "std_c": round(float(r.std()), 3),
+                          "px": int(r.size)}
+    return out

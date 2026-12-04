@@ -125,6 +125,64 @@ def main():
         assert len(r) == 4 and {x["burst_pos"] for x in r} == {"1", "2", "3", "4"}, r
         print("burst ok")
 
+        # thermal: probes / ROI / alarm / temps map / history, TIFF + CSV + scaled PNG, calibration policies
+        req("PUT", "/api/settings", {"thermal": {"probes": [[0.5, 0.5], [0.1, 0.1]], "roi": [0.3, 0.3, 0.7, 0.7],
+                                                 "alarm_enabled": True, "alarm_source": "max", "alarm_high": 10,
+                                                 "alarm_email": False}})
+        time.sleep(4)
+        st = req("GET", "/api/status")
+        assert len(st["thermal"]["probes_c"]) == 2 and st["thermal"]["roi"]["px"] > 0, st["thermal"]
+        assert st["thermal_alarm"]["active"] and st["thermal_alarm"]["kind"] == "high", st["thermal_alarm"]
+        assert st["thermal"]["ambient_src"] == "TH10S" and "calibration" in st["devices"]["thermal"]
+        assert len(req("GET", "/api/thermal/temps")) == 2 * 120 * 90
+        assert len(req("GET", "/api/thermal/history?minutes=5")) >= 1
+        s = req("POST", "/api/sessions", {
+            "name": "thermal_opts", "mode": "snapshot", "sources": {"rgb": False, "thermal": True, "env": True},
+            "thermal_save": {"tiff": True, "csv": True, "color_scale": 4, "color_overlay": True},
+            "thermal_shutter_before": True})
+        req("PUT", "/api/settings", {"thermal": {"alarm_enabled": False}})   # re-arm: alarm events go to running sessions
+        time.sleep(2.5)
+        req("PUT", "/api/settings", {"thermal": {"alarm_enabled": True}})
+        req("POST", f"/api/sessions/{s['id']}/capture")
+        time.sleep(4)
+        r = rows(data, s["id"])
+        assert len(r) == 1, r
+        x = r[0]
+        sd = data / "datasets" / s["id"]
+        import tifffile
+        import cv2
+        tif = tifffile.imread(sd / x["thermal_tiff_file"])
+        assert tif.shape == (90, 120) and 15 < float(tif.mean()) < 35, tif.shape
+        with tifffile.TiffFile(sd / x["thermal_tiff_file"]) as tf:
+            assert "emissivity=" in tf.pages[0].tags["ImageDescription"].value
+        assert cv2.imread(str(sd / x["thermal_color_file"])).shape[:2] == (360, 480)
+        assert (sd / x["thermal_csv_file"]).read_text().count(chr(10)) == 90
+        assert x["thermal_roi_mean_c"] and x["thermal_probes_c"].count(";") == 1 and x["thermal_emissivity"] == "0.95"
+        assert "shutter calibrated" in x["thermal_note"], x["thermal_note"]
+        ev = (sd / "events.log").read_text(encoding="utf-8")
+        assert "Thermal alarm" in ev, ev
+        req("POST", f"/api/sessions/{s['id']}/stop")
+        s = req("POST", "/api/sessions", {"name": "calskip", "mode": "snapshot", "thermal_cal_policy": "skip",
+                                           "sources": {"rgb": True, "thermal": True, "env": False}})
+        req("POST", "/api/thermal/shutter")
+        time.sleep(0.4)
+        req("POST", f"/api/sessions/{s['id']}/capture")
+        time.sleep(2.5)
+        r = rows(data, s["id"])
+        assert len(r) == 1 and r[0]["missing"] == "thermal" and r[0]["thermal_note"].startswith("skipped"), r
+        req("POST", f"/api/sessions/{s['id']}/stop")
+        s = req("POST", "/api/sessions", {"name": "calwait", "mode": "snapshot",
+                                           "sources": {"rgb": True, "thermal": True, "env": False}})
+        req("POST", "/api/thermal/shutter")
+        time.sleep(0.4)
+        req("POST", f"/api/sessions/{s['id']}/capture")
+        time.sleep(3)
+        r = rows(data, s["id"])
+        assert len(r) == 1 and r[0]["thermal_temp_file"] and r[0]["thermal_note"].startswith("waited"), r
+        req("POST", f"/api/sessions/{s['id']}/stop")
+        req("PUT", "/api/settings", {"thermal": {"probes": [], "roi": None, "alarm_enabled": False}})
+        print("thermal options ok:", x["thermal_note"], "| roi", x["thermal_roi_mean_c"], "| probes", x["thermal_probes_c"])
+
         # stream for ~4 s (jpg + thermal chunks + color video)
         s = req("POST", "/api/sessions", {"name": "stream", "mode": "stream", "stream_fps": {"rgb": 5, "thermal": 5},
                                            "stop": {"type": "duration", "duration_min": 0.07}})

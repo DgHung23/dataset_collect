@@ -60,8 +60,11 @@ TIME_COLS = ["timestamp", "unix_ts", "utc", "date", "time", "hour_of_day", "elap
 MANIFEST_COLS = [
     "index", *TIME_COLS, "label", "trigger", "burst_id", "burst_pos",
     "rgb_file", "rgb_ts", "rgb_skew_ms",
-    "thermal_temp_file", "thermal_raw_file", "thermal_color_file", "thermal_ts", "thermal_skew_ms",
+    "thermal_temp_file", "thermal_raw_file", "thermal_color_file", "thermal_tiff_file", "thermal_csv_file",
+    "thermal_ts", "thermal_skew_ms",
     "thermal_min_c", "thermal_max_c", "thermal_mean_c", "thermal_center_c", "thermal_fpa_c",
+    "thermal_roi_mean_c", "thermal_roi_min_c", "thermal_roi_max_c", "thermal_probes_c",
+    "thermal_ambient_c", "thermal_emissivity", "thermal_since_cal_s", "thermal_note",
     "env_ts", "env_temperature_c", "env_humidity_pct",
     "missing",
 ]
@@ -88,7 +91,14 @@ DEFAULT_SESSION: dict[str, Any] = {
     "window": {"enabled": False, "start": "06:00", "end": "18:00"},
     "rgb_format": "jpg",
     "jpg_quality": 95,
-    "thermal_save": {"temp_npy": True, "raw_npy": True, "color_png": True},
+    "thermal_save": {"temp_npy": True, "raw_npy": True, "color_png": True, "tiff": False, "csv": False,
+                     "color_scale": 1,          # PNG upscale factor (1 = native 120x90)
+                     "color_smooth": True,      # bicubic when upscaling
+                     "color_overlay": False},   # burn time / center / min / max / color bar into the PNG
+    # what to do when a capture falls on a shutter calibration (image frozen ~1-3 s)
+    "thermal_cal_policy": "wait",      # wait (for a fresh, settled frame) | skip | use_last (flagged)
+    "thermal_cal_wait_s": 10,
+    "thermal_shutter_before": False,   # run a shutter calibration right before each capture
     "sync_tolerance_ms": 300,
     "require_all": False,
     "retries": 3,
@@ -133,6 +143,11 @@ def validate_config(raw: dict) -> dict:
     if cfg["rgb_format"] not in ("jpg", "png"):
         raise SessionError("rgb_format must be jpg or png")
     cfg["jpg_quality"] = int(min(100, max(50, int(cfg["jpg_quality"]))))
+    if cfg["thermal_cal_policy"] not in ("wait", "skip", "use_last"):
+        raise SessionError("thermal_cal_policy must be wait, skip or use_last")
+    cfg["thermal_cal_wait_s"] = float(min(60, max(1, float(cfg["thermal_cal_wait_s"]))))
+    sc = int(cfg["thermal_save"].get("color_scale", 1) or 1)
+    cfg["thermal_save"]["color_scale"] = sc if sc in (1, 2, 4, 6, 8, 12, 16) else 1
     return cfg
 
 
@@ -177,6 +192,7 @@ class Session:
         self._next_index = self._scan_next_index()
         self._last_save = 0.0
         self._csv_headers: dict[Path, list[str]] = {}
+        self._notes: dict[str, str] = {}
         self._prev_cap_ts = parse_iso(state.get("last_capture_at"))
         self._recorders: dict[str, "_StreamWriter"] = {}
 
@@ -300,7 +316,8 @@ class Session:
                 raise SessionError("nothing to retake")
             last = rows[-1]
             idx = int(last["index"])
-            for col in ("rgb_file", "thermal_temp_file", "thermal_raw_file", "thermal_color_file"):
+            for col in ("rgb_file", "thermal_temp_file", "thermal_raw_file", "thermal_color_file",
+                        "thermal_tiff_file", "thermal_csv_file"):
                 if last.get(col):
                     try:
                         (self.path / last[col]).unlink()
@@ -469,6 +486,8 @@ class Session:
     def _grab(self, src: str, t_req: float) -> Any:
         w = self.dev[src]
         tol = self.cfg["sync_tolerance_ms"] / 1000.0
+        if src == "thermal":
+            return self._grab_thermal(w, t_req, tol)
         if src == "env":
             interval = float(config.settings.get("env").get("poll_interval_s", 2))
             return w.latest(max_age=max(10.0, 3 * interval))
@@ -477,10 +496,66 @@ class Session:
             s = w.latest(max_age=tol)  # accept a slightly older frame within tolerance
         return s
 
+    def _grab_thermal(self, w, t_req: float, tol: float) -> Any:
+        """Thermal frame honoring the calibration policy (the image freezes during a shutter)."""
+        pol = self.cfg.get("thermal_cal_policy", "wait")
+        if getattr(w, "calibrating", False) or (getattr(w, "last_cal_end", 0) or 0) > t_req - 0.05:
+            if pol == "skip":
+                self._notes["thermal"] = "skipped: camera calibrating"
+                return None
+            if pol == "use_last":
+                s = w.latest(max_age=30)
+                if s is not None:
+                    self._notes["thermal"] = "calibrating: last frame before calibration"
+                return s
+            s = self._wait_settled(w, self.cfg.get("thermal_cal_wait_s", 10))
+            if s is not None:
+                self._notes["thermal"] = f"waited for calibration ({time.time() - t_req:.1f}s)"
+                return s
+        s = w.wait_after(t_req, timeout=max(1.0, tol + 0.5))
+        if s is None and not getattr(w, "calibrating", False):
+            s = w.latest(max_age=tol)
+        return s
+
+    def _wait_settled(self, w, max_wait: float):
+        """Wait until calibration is over and the temporal average is full again."""
+        deadline = time.time() + float(max_wait)
+        while getattr(w, "calibrating", False) and time.time() < deadline and not self._stop_req.is_set():
+            time.sleep(0.05)
+        if getattr(w, "calibrating", False):
+            return None
+        need = max(1, int(config.settings.get("thermal").get("avg_frames", 4)))
+        end = getattr(w, "last_cal_end", 0) or time.time()
+        s, n = None, 0
+        while n < need and time.time() < deadline:
+            s = w.wait_after(end if s is None else s.ts, timeout=max(0.2, deadline - time.time()))
+            if s is None:
+                break
+            n += 1
+        return s
+
+    def _shutter_before(self) -> None:
+        w = self.dev["thermal"]
+        if w.state != "online":
+            return
+        n0 = getattr(w, "cal_count", 0)
+        w.request_action("shutter")
+        deadline = time.time() + 15
+        while getattr(w, "cal_count", 0) == n0 and time.time() < deadline and not self._stop_req.is_set():
+            time.sleep(0.05)
+        if getattr(w, "cal_count", 0) != n0:
+            self._wait_settled(w, 5)
+            self._notes["thermal"] = "shutter calibrated before capture"
+        else:
+            self.event("shutter before capture timed out", "warning")
+
     def _capture_set(self, trigger: str, burst: tuple[int, int] | None = None) -> None:
         srcs = [s for s in SOURCES if self.cfg["sources"].get(s)]
         retries = max(0, int(self.cfg.get("retries", 3)))
         got: dict[str, Any] = {}
+        self._notes = {}
+        if "thermal" in srcs and self.cfg.get("thermal_shutter_before") and (not burst or burst[1] == 1):
+            self._shutter_before()
         t_req = time.time()
         for attempt in range(retries + 1):
             for src in srcs:
@@ -489,6 +564,8 @@ class Session:
                     if s is not None:
                         got[src] = s
             if len(got) == len(srcs) or trigger == "burst":
+                break
+            if "thermal" not in got and self._notes.get("thermal", "").startswith("skipped"):
                 break
             time.sleep(0.5)
             t_req = time.time()
@@ -554,19 +631,36 @@ class Session:
                 rel = f"thermal/{day}/{stem}_raw.npy"
                 atomic_write_bytes(self.path / rel, _npy_bytes(s.data["y16"].astype(np.uint16)), fsync=False)
                 row["thermal_raw_file"] = rel
+            m = s.data["meta"]
             if ts_cfg.get("color_png", True):
-                ok, buf = cv2.imencode(".png", s.data["color"])
+                ok, buf = cv2.imencode(".png", thermal_png_image(s.data, s.ts, ts_cfg))
                 if ok:
-                    m = s.data["meta"]
                     rel = f"thermal/{day}/{stem}_color.png"
                     meta = png_time_meta(s.ts, {"Description": desc,
                                                 "ColorRange": f"{m.get('color_min_c')}..{m.get('color_max_c')} C"})
                     atomic_write_bytes(self.path / rel, png_add_text(buf.tobytes(), meta), fsync=False)
                     row["thermal_color_file"] = rel
-            m = s.data["meta"]
+            if ts_cfg.get("tiff"):
+                rel = f"thermal/{day}/{stem}_temp.tif"
+                atomic_write_bytes(self.path / rel, radiometric_tiff(s.data["temp"], s.ts, m, desc), fsync=False)
+                row["thermal_tiff_file"] = rel
+            if ts_cfg.get("csv"):
+                rel = f"thermal/{day}/{stem}_temp.csv"
+                b = io.StringIO()
+                np.savetxt(b, s.data["temp"], fmt="%.2f", delimiter=",")
+                atomic_write_bytes(self.path / rel, b.getvalue().encode(), fsync=False)
+                row["thermal_csv_file"] = rel
+            r = m.get("roi") or {}
             row.update(thermal_ts=now_iso(s.ts), thermal_skew_ms=round((s.ts - t_req) * 1000),
                        thermal_min_c=m["min_c"], thermal_max_c=m["max_c"], thermal_mean_c=m["mean_c"],
-                       thermal_center_c=m["center_c"], thermal_fpa_c=m["fpa_c"])
+                       thermal_center_c=m["center_c"], thermal_fpa_c=m["fpa_c"],
+                       thermal_roi_mean_c=r.get("mean_c", ""), thermal_roi_min_c=r.get("min_c", ""),
+                       thermal_roi_max_c=r.get("max_c", ""),
+                       thermal_probes_c=";".join(str(v) for v in m.get("probes_c") or []),
+                       thermal_ambient_c=m.get("ambient_c", ""), thermal_emissivity=m.get("emissivity", ""),
+                       thermal_since_cal_s=_fmt(m.get("since_cal_s")))
+        if self._notes.get("thermal"):
+            row["thermal_note"] = self._notes["thermal"]
         if "env" in got:
             s = got["env"]
             row.update(env_ts=now_iso(s.ts), env_temperature_c=_fmt(s.data.get("temperature_c")),
@@ -913,6 +1007,61 @@ def _fmt(v) -> str:
     return "" if v is None else f"{v:.1f}"
 
 
+def thermal_png_image(d: dict, ts: float, ts_cfg: dict) -> np.ndarray:
+    """Saved false-color image: optional upscale and burnt-in time / temperatures / color bar."""
+    img = d["color"]
+    k = int(ts_cfg.get("color_scale", 1) or 1)
+    if k > 1:
+        interp = cv2.INTER_CUBIC if ts_cfg.get("color_smooth", True) else cv2.INTER_NEAREST
+        img = cv2.resize(img, (img.shape[1] * k, img.shape[0] * k), interpolation=interp)
+    if not ts_cfg.get("color_overlay"):
+        return img
+    img = img.copy()
+    m = d.get("meta", {})
+    h, w = img.shape[:2]
+    fs = max(0.3, w / 600 * 0.5)
+    th = max(1, int(round(fs * 2)))
+    bar_w = max(6, w // 30)
+    lo, hi = m.get("color_min_c"), m.get("color_max_c")
+    from .vendor.uti120.palettes import apply_palette
+    grad = np.linspace(255, 0, max(2, h - 40)).astype(np.uint8)[:, None].repeat(bar_w, 1)
+    pal = apply_palette(grad, int(config.settings.get("thermal").get("palette", 5)))
+    img[20:20 + pal.shape[0], w - bar_w - 4:w - 4] = pal
+
+    def put(text: str, y: int, x: int = 4) -> None:
+        cv2.putText(img, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, fs, (0, 0, 0), th + 2, cv2.LINE_AA)
+        cv2.putText(img, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, fs, (255, 255, 255), th, cv2.LINE_AA)
+
+    lh = int(22 * fs / 0.5)
+    put(file_stamp(ts).replace("_", " "), lh)
+    put(f"C {m.get('center_c')}  max {m.get('max_c')}  min {m.get('min_c')}", h - 6)
+    if hi is not None:
+        put(f"{hi:.1f}", lh, w - bar_w - 4 - int(70 * fs / 0.5))
+        put(f"{lo:.1f}", h - 6 - lh, w - bar_w - 4 - int(70 * fs / 0.5))
+    return img
+
+
+def radiometric_tiff(temp: np.ndarray, ts: float, meta: dict, desc: str) -> bytes:
+    """float32 TIFF where pixel = °C (opens in ImageJ/Fiji, QGIS, MATLAB). Metadata as ImageJ key=value."""
+    import tifffile
+    t = np.ascontiguousarray(temp, dtype=np.float32)
+    lines = ["ImageJ=1.53k", "unit=C", f"min={float(t.min()):.2f}", f"max={float(t.max()):.2f}",
+             f"timestamp={now_iso(ts)}", f"unix_ts={ts:.3f}", f"description={desc}"]
+    for k in ("emissivity", "ambient_c", "ambient_src", "fpa_c", "lens_c", "shutter_c", "range",
+              "frame_counter", "since_cal_s"):
+        if meta.get(k) is not None:
+            lines.append(f"{k}={meta[k]}")
+    th = config.settings.get("thermal")
+    lines.append("filters=" + ",".join(f"{k}:{th.get(k)}" for k in (
+        "destripe", "destripe_strength", "avg_frames", "tff_std", "spatial_sigma", "flatfield", "rotate", "flip")))
+    b = io.BytesIO()
+    tifffile.imwrite(b, t, photometric="minisblack", description="\n".join(lines), software="fruit_collect",
+                     datetime=time.strftime("%Y:%m:%d %H:%M:%S", time.localtime(ts)),
+                     compression="zlib", metadata=None,
+                     extratags=[(340, "f", 1, float(t.min()), True), (341, "f", 1, float(t.max()), True)])
+    return b.getvalue()
+
+
 def write_readme(s: "Session") -> None:
     """Human readable description of the dataset folder (time conventions first)."""
     c, st = s.cfg, s.state
@@ -948,11 +1097,20 @@ def write_readme(s: "Session") -> None:
         "  rgb/<day>/<stem>.jpg|png                 RGB image",
         "  thermal/<day>/<stem>_temp.npy            float32 °C, filtered (see below)",
         "  thermal/<day>/<stem>_raw.npy             uint16 raw Y16 sensor values, unfiltered",
-        "  thermal/<day>/<stem>_color.png           false-color preview",
+        "  thermal/<day>/<stem>_color.png           false-color image (color range in the PNG text chunk)",
+        "  thermal/<day>/<stem>_temp.tif            (optional) float32 °C radiometric TIFF, metadata in ImageDescription",
+        "  thermal/<day>/<stem>_temp.csv            (optional) °C matrix as CSV",
         "  stream/...                               stream mode, see stream/*_frames.csv (one row per frame)",
         "",
         "THERMAL PROCESSING (at session start)",
-        f"  emissivity={th.get('emissivity')}  destripe={th.get('destripe')} (strength {th.get('destripe_strength')})",
+        f"  emissivity={th.get('emissivity')}  reflected/ambient={th.get('ambient_mode')} "
+        f"(manual value {th.get('ambient_temp')} °C; per-capture value in thermal_ambient_c)",
+        f"  calibration: auto={th.get('auto_shutter')} periodic every {th.get('cal_interval')} s; capture policy "
+        f"{c.get('thermal_cal_policy')}, shutter before each capture={c.get('thermal_shutter_before')}",
+        "  thermal_since_cal_s = seconds since the last shutter calibration; thermal_note explains waits/skips.",
+        f"  ROI={th.get('roi')}  probes={th.get('probes')} (normalised x,y in the saved orientation) ->",
+        "  thermal_roi_mean_c / _min_c / _max_c and thermal_probes_c (';' separated, P1;P2;...)",
+        f"  destripe={th.get('destripe')} (strength {th.get('destripe_strength')})",
         f"  temporal average={th.get('avg_frames')} frames  vendor TFF={th.get('tff_std')}  spatial sigma={th.get('spatial_sigma')}",
         f"  flat-field={th.get('flatfield')}  color={th.get('color_mode')} {th.get('color_min')}..{th.get('color_max')} °C",
         f"  rotate={th.get('rotate')} flip={th.get('flip')}",

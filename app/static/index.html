@@ -38,16 +38,21 @@
       <div class="card-head">
         <span class="dot" id="dot-thermal"></span><h3>Camera nhiệt</h3><span class="sub" id="sub-thermal"></span>
         <div class="spacer"></div>
-        <button class="ghost sm" onclick="thermal('shutter')" title="Chụp khung tối để hiệu chỉnh offset">Shutter</button>
-        <button class="ghost sm" onclick="thermal('nuc')" title="Hiệu chỉnh NUC phần cứng">NUC</button>
+        <button class="ghost sm" onclick="thermal('shutter')" data-tip="Hiệu chuẩn màn trập: đóng màn trập, chụp khung tối để hiệu chỉnh lại offset từng pixel. Ảnh đứng ~1–2 giây.">Shutter</button>
+        <button class="ghost sm" onclick="thermal('nuc')" data-tip="NUC đầy đủ: hiệu chỉnh không đồng đều phần cứng rồi chụp khung tối. Dùng khi ảnh có vệt/loang lổ bất thường.">NUC</button>
         <a class="btn ghost sm" href="/api/snapshot/thermal.jpg" download title="Tải ảnh hiện tại">⤓</a>
         <button class="ghost sm" onclick="restartDev('thermal')" title="Kết nối lại">↻</button>
         <button class="ghost sm cfg-btn" data-cfg="thermal" title="Cấu hình camera nhiệt, giảm nhiễu">⚙</button>
       </div>
       <div class="view thermal"><img id="img-thermal" alt=""><div class="nosignal" id="ns-thermal">Đang kết nối...</div>
         <div class="badge-tl" id="ts-thermal"></div>
+        <div class="cal-badge" id="cal-badge" hidden>Đang hiệu chuẩn màn trập — ảnh tạm dừng</div>
         <div class="colorbar" id="colorbar"><span id="cb-max"></span><i></i><span id="cb-min"></span></div></div>
+      <div class="hint th-hint">Nhấp: đặt điểm đo · Kéo: chọn vùng ROI · Chuột phải: xoá · Di chuột: đọc nhiệt độ</div>
       <div class="tstats" id="tstats"></div>
+      <div class="th-chart-head"><small>Nhiệt độ theo thời gian</small><div class="spacer"></div>
+        <div class="seg" id="th-range"><button data-m="5">5 phút</button><button data-m="15" class="on">15 phút</button><button data-m="60">1 giờ</button><button data-m="1440">24 giờ</button></div></div>
+      <canvas id="th-chart"></canvas>
       <div class="cfg" id="cfg-thermal" hidden></div>
     </article>
 
@@ -153,6 +158,16 @@
       <label class="check"><input type="checkbox" name="th_temp" checked> Nhiệt: ma trận °C (.npy float32)</label>
       <label class="check"><input type="checkbox" name="th_raw" checked> Nhiệt: raw Y16 (.npy uint16)</label>
       <label class="check"><input type="checkbox" name="th_color" checked> Nhiệt: ảnh màu (.png)</label>
+      <label class="check"><input type="checkbox" name="th_tiff"> Nhiệt: TIFF °C radiometric (.tif float32)</label>
+      <label class="check"><input type="checkbox" name="th_csv"> Nhiệt: ma trận °C dạng CSV (mở bằng Excel)</label>
+      <div class="row">
+        <label>Phóng to ảnh màu nhiệt<select name="th_scale"><option value="1">1× (120×90 gốc)</option><option value="2">2× (240×180)</option><option value="4">4× (480×360)</option><option value="8">8× (960×720)</option><option value="16">16× (1920×1440)</option></select></label>
+        <label>Khi chụp trúng lúc hiệu chuẩn<select name="thermal_cal_policy"><option value="wait">Chờ hiệu chuẩn xong, lấy khung ổn định (khuyến nghị)</option><option value="skip">Bỏ qua nguồn nhiệt lần này (ghi chú)</option><option value="use_last">Dùng khung cuối trước hiệu chuẩn (gắn cờ)</option></select></label>
+        <label>Chờ hiệu chuẩn tối đa (s)<input type="number" name="thermal_cal_wait_s" value="10" min="1" max="60"></label>
+      </div>
+      <label class="check"><input type="checkbox" name="th_smooth" checked> Làm mịn khi phóng to ảnh màu (bicubic)</label>
+      <label class="check"><input type="checkbox" name="th_overlay"> Ghi thời gian, nhiệt độ tâm/max/min và thang màu lên ảnh màu</label>
+      <label class="check"><input type="checkbox" name="thermal_shutter_before"> Hiệu chuẩn màn trập ngay trước mỗi lần chụp (chính xác hơn, chậm ~2 s)</label>
       <label class="check"><input type="checkbox" name="require_all"> Bắt buộc đủ mọi nguồn (thiếu thì bỏ lần chụp, thử lại)</label>
     </details>
     <p class="hint">Mỗi file sẽ được đặt tên theo thời điểm chụp <code>000001_2026-12-04_17-45-57.801</code>, xếp theo thư mục ngày; manifest có thêm các cột elapsed_s, day_index, hour_of_day, dt_prev_s.</p>

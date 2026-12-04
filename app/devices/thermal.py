@@ -18,12 +18,13 @@ from .. import config
 from ..util import mkdirs, own, own_tree
 from .base import DeviceError, DeviceWorker
 from .rgb import orient
-from .thermal_filters import ThermalFilter, colorize, fpn_from_frames
+from .thermal_filters import ThermalFilter, colorize, fpn_from_frames, measure
 
 log = logging.getLogger(__name__)
 
 FRAME_W, FRAME_H, PIX_OFF = 120, 90, 360
 FLATFIELD_FRAMES = 40
+CAL_DONE_FRAMES = 3      # frames discarded after a shutter (sensor settling)
 
 
 def _fpn_path(serial: str):
@@ -44,7 +45,15 @@ class ThermalWorker(DeviceWorker):
         self.serial = ""
         self._ff_frames: list[np.ndarray] | None = None
         self.flatfield_status = ""
-        self._last_forced_shutter = time.time()
+        # calibration bookkeeping (shown in the UI, used by the recorder's capture policy)
+        self.calibrating = False
+        self.cal_kind = ""
+        self.cal_count = 0
+        self.last_cal_end = 0.0
+        self.last_cal_dur = 0.0
+        self._cal_next: dict = {}
+        # reflected/ambient temperature source (set by the DeviceManager: TH10S reading)
+        self.ambient_provider = None
 
     @property
     def fail_limit(self) -> int:  # type: ignore[override]
@@ -67,7 +76,18 @@ class ThermalWorker(DeviceWorker):
         d = super().status()
         d["flatfield"] = {"active": self.filter.fpn is not None, "status": self.flatfield_status,
                           "collecting": self._ff_frames is not None}
+        d["calibration"] = calibration_status(self)
         return d
+
+    def ambient(self, cfg: dict) -> tuple[float, str]:
+        if cfg.get("ambient_mode", "env") == "env" and self.ambient_provider:
+            try:
+                v = self.ambient_provider()
+            except Exception:  # never let the env sensor break the thermal loop
+                v = None
+            if v is not None:
+                return float(v), "TH10S"
+        return float(cfg.get("ambient_temp", 22.0)), "manual"
 
     # ------------------------------------------------------------------ io
     def open(self) -> None:
@@ -126,7 +146,7 @@ class ThermalWorker(DeviceWorker):
         for _ in range(10):
             self.cam.request_frame()
             time.sleep(0.02)
-        self._dark_capture()
+        self._calibrate("shutter")
         for _ in range(5):
             self.cam.request_frame()
 
@@ -135,36 +155,83 @@ class ThermalWorker(DeviceWorker):
         self.info["calibrated"] = self.calibrated
         self.info["resolution"] = f"{FRAME_W}x{FRAME_H}"
 
-    def _dark_capture(self) -> None:
-        dark, sh_t, lens_t, fpa_t = self.cam.trigger_shutter_with_dark_capture()
-        if dark is not None:
-            self.proc.set_dark_frame(dark, sh_t, lens_t, fpa_t)
-        else:
-            self.cam.trigger_shutter()
-        time.sleep(0.3)
-        for _ in range(3):
-            self.cam.request_frame()
-        self.filter.reset()
-        self._last_forced_shutter = time.time()
+    def _calibrate(self, kind: str) -> None:
+        """Shutter (dark-frame refresh), full NUC or post-range-switch refresh. The image freezes meanwhile."""
+        self.calibrating, self.cal_kind = True, kind
+        t0 = time.time()
+        try:
+            if kind == "nuc":
+                self.cam.trigger_shutter()
+                time.sleep(0.5)
+            self._dark_capture()
+            if self.shutter is not None and self.proc is not None:
+                (self.shutter.did_nuc if kind == "nuc" else self.shutter.did_shutter)(self.proc.fpa_temp)
+        finally:
+            self.calibrating = False
+            self.last_cal_end = time.time()
+            self.last_cal_dur = round(self.last_cal_end - t0, 2)
+            self.cal_count += 1
+            log.debug("[thermal] %s done in %.2fs", kind, self.last_cal_dur)
 
-    def _do_nuc(self) -> None:
-        self.cam.trigger_shutter()
-        time.sleep(0.5)
-        self._dark_capture()
-        self.shutter.did_nuc(self.proc.fpa_temp)
+    def _dark_capture(self) -> None:
+        """Dark frame with the shutter closed.
+
+        Faster variant from the reference web viewer (collect_dataset/uti120/web/engine.py):
+        the vendor routine first reads 10 live frames only to learn the shutter / lens / FPA
+        temperatures, which the processor already parsed from the last frame. Falls back to
+        the vendor routine when those look implausible (e.g. right after connecting).
+        """
+        from ..vendor.uti120.constants import (FRAME_HEIGHT, FRAME_PIXELS, FRAME_SIZE, FRAME_WIDTH,
+                                               PIXEL_OFFSET, STATUS_IDLE, STATUS_IMAGE_UPLOAD)
+        cam, proc = self.cam, self.proc
+        st, lt, ft = proc.shutter_temp, proc.lens_temp, proc.fpa_temp
+        if 5.0 < st < 50.0 and 5.0 < lt < 80.0 and 5.0 < ft < 80.0:
+            cam.set_run_status(STATUS_IDLE)
+            time.sleep(0.1)
+            cam.shutter_close()
+            time.sleep(0.5)
+            cam.set_run_status(STATUS_IMAGE_UPLOAD)
+            time.sleep(0.3)
+            for _ in range(8):                      # sensor settling after shutter close
+                cam.request_frame()
+                time.sleep(0.02)
+            frames = []
+            for _ in range(15):
+                raw = cam.request_frame()
+                if raw and len(raw) == FRAME_SIZE:
+                    px = np.frombuffer(raw, dtype="<u2")[PIXEL_OFFSET:PIXEL_OFFSET + FRAME_PIXELS]
+                    if len(px) == FRAME_PIXELS:
+                        frames.append(px.reshape(FRAME_HEIGHT, FRAME_WIDTH).astype(np.float32))
+                if len(frames) >= 5:
+                    break
+                time.sleep(0.02)
+            dark = np.mean(frames, axis=0) if frames else None
+            cam.set_run_status(STATUS_IDLE)
+            time.sleep(0.1)
+            cam.shutter_open()
+            time.sleep(0.5)
+            cam.set_run_status(STATUS_IMAGE_UPLOAD)
+            time.sleep(0.2)
+            sh_t, lens_t, fpa_t = st, lt, ft
+        else:
+            dark, sh_t, lens_t, fpa_t = cam.trigger_shutter_with_dark_capture()
+        if dark is not None:
+            proc.set_dark_frame(dark, sh_t, lens_t, fpa_t)
+        else:
+            cam.trigger_shutter()
+        time.sleep(0.3)
+        for _ in range(CAL_DONE_FRAMES):
+            cam.request_frame()
+        self.filter.reset()
 
     def read(self) -> dict | None:
         cfg = config.settings.get("thermal")
         act, self._pending = self._pending, None
-        if act == "shutter":
-            self._dark_capture()
-            self.shutter.did_shutter(self.proc.fpa_temp)
-            return None
-        if act == "nuc":
-            self._do_nuc()
+        if act in ("shutter", "nuc"):
+            self._calibrate(act)
             return None
         if act == "flatfield":
-            self._dark_capture()             # fresh offset first, then collect
+            self._calibrate("shutter")       # fresh offset first, then collect
             self._ff_frames = []
             self.flatfield_status = "collecting"
 
@@ -173,6 +240,8 @@ class ThermalWorker(DeviceWorker):
             return None
         ts = time.time()
         self.proc.emissivity = float(cfg.get("emissivity", 0.95))
+        ambient, ambient_src = self.ambient(cfg)
+        self.proc.ambient_temp = ambient
         self.proc.palette_idx = int(cfg.get("palette", 5))
         self.proc.set_tff_param(int(cfg.get("tff_std", 5)))
         if self.proc.process(raw) is None or self.proc._temp_map is None:
@@ -196,24 +265,21 @@ class ThermalWorker(DeviceWorker):
 
         temp = self.filter.apply(temp_raw, cfg)
 
-        # periodic re-calibration, like the reference viewer, plus an optional fixed interval
-        forced = float(cfg.get("shutter_interval_s", 0) or 0)
-        if forced > 0 and time.time() - self._last_forced_shutter >= forced:
-            self._dark_capture()
-            self.shutter.did_shutter(self.proc.fpa_temp)
-        elif cfg.get("auto_shutter", True):
+        # automatic re-calibration (APK logic: FPA drift + periodic timer once warm)
+        iv = int(cfg.get("cal_interval", 60) or 0)
+        self.shutter.PERIODIC_INTERVAL = float(iv) if iv > 0 else 1e12
+        if cfg.get("auto_shutter", True):
             action = self.shutter.check(self.proc.fpa_temp, self.proc.frame_counter)
-            if action == "nuc":
-                self._do_nuc()
-            elif action == "shutter":
-                self._dark_capture()
-                self.shutter.did_shutter(self.proc.fpa_temp)
+            if action in ("nuc", "shutter"):
+                self._calibrate(action)
+        self._cal_next = self.shutter.time_until_next(self.proc.fpa_temp)
+        self._cal_next["warm"] = (time.time() - self.shutter._start_time) >= self.shutter.PERIODIC_ENABLE_TIME
         new_range = self.proc.check_range_switch()
         if new_range is not None:
             pkg = self.proc.switch_range(new_range)
             self.cam.set_measure_range(pkg.sensor_gain, pkg.sensor_int, pkg.sensor_res)
             time.sleep(0.3)
-            self._dark_capture()
+            self._calibrate("range")
 
         color, lo, hi = colorize(temp, cfg)
         rot, flip = cfg.get("rotate", 0), cfg.get("flip", False)
@@ -232,7 +298,10 @@ class ThermalWorker(DeviceWorker):
                 "frame_counter": int(self.proc.frame_counter),
                 "calibrated": self.calibrated,
                 "color_min_c": round(lo, 2), "color_max_c": round(hi, 2),
-            },
+                "ambient_c": round(ambient, 2), "ambient_src": ambient_src,
+                "emissivity": float(cfg.get("emissivity", 0.95)),
+                "since_cal_s": round(ts - self.last_cal_end, 1) if self.last_cal_end else None,
+            } | measure(temp, cfg),
         }
 
     def close(self) -> None:
@@ -263,14 +332,39 @@ class FakeThermalWorker(DeviceWorker):
     def __init__(self) -> None:
         super().__init__()
         self.filter = ThermalFilter()
+        self._pending: str | None = None
+        self.calibrating = False
+        self.cal_kind = ""
+        self.cal_count = 0
+        self.last_cal_end = 0.0
+        self.last_cal_dur = 0.0
+        self._cal_next: dict = {"periodic_remaining": None, "shutter_drift_pct": 0.0, "nuc_drift_pct": 0.0,
+                                "warm": True}
+        self._last_auto = time.time()
+        self.ambient_provider = None
+
+    ambient = ThermalWorker.ambient
 
     def request_action(self, action: str) -> None:
         log.info("[thermal-sim] %s", action)
+        if action in ("shutter", "nuc"):
+            self._pending = action
 
     def status(self) -> dict:
         d = super().status()
         d["flatfield"] = {"active": False, "status": "simulated", "collecting": False}
+        d["calibration"] = calibration_status(self)
         return d
+
+    def _fake_cal(self, kind: str) -> None:
+        self.calibrating, self.cal_kind = True, kind
+        t0 = time.time()
+        time.sleep(1.0)
+        self.calibrating = False
+        self.last_cal_end = time.time()
+        self.last_cal_dur = round(self.last_cal_end - t0, 2)
+        self.cal_count += 1
+        self.filter.reset()
 
     def open(self) -> None:
         self.info = {"device": "simulated", "resolution": f"{FRAME_W}x{FRAME_H}", "calibrated": False}
@@ -280,6 +374,14 @@ class FakeThermalWorker(DeviceWorker):
 
     def read(self) -> dict | None:
         cfg = config.settings.get("thermal")
+        act, self._pending = self._pending, None
+        iv = int(cfg.get("cal_interval", 60) or 0)
+        if act or (cfg.get("auto_shutter", True) and iv and time.time() - self._last_auto >= iv):
+            self._last_auto = time.time()
+            self._fake_cal(act or "shutter")
+            return None
+        self._cal_next["periodic_remaining"] = max(0.0, iv - (time.time() - self._last_auto)) if iv else None
+        ambient, ambient_src = self.ambient(cfg)
         time.sleep(0.1)
         t = time.time()
         temp = (24 + 1.5 * self._blob + 0.3 * np.sin(t / 5) + self._stripes
@@ -293,4 +395,19 @@ class FakeThermalWorker(DeviceWorker):
         return {"_ts": t, "color": color, "temp": temp, "y16": y16,
                 "meta": _stats(temp) | {"fpa_c": 30.0, "lens_c": 29.0, "shutter_c": 29.5, "range": "low",
                                         "frame_counter": 0, "calibrated": False,
-                                        "color_min_c": round(lo, 2), "color_max_c": round(hi, 2)}}
+                                        "color_min_c": round(lo, 2), "color_max_c": round(hi, 2),
+                                        "ambient_c": round(ambient, 2), "ambient_src": ambient_src,
+                                        "emissivity": float(cfg.get("emissivity", 0.95)),
+                                        "since_cal_s": round(t - self.last_cal_end, 1) if self.last_cal_end else None,
+                                        } | measure(temp, cfg)}
+
+
+def calibration_status(w) -> dict:
+    n = getattr(w, "_cal_next", {}) or {}
+    rem = n.get("periodic_remaining")
+    return {"calibrating": bool(w.calibrating), "kind": w.cal_kind, "count": w.cal_count,
+            "last_end": w.last_cal_end or None, "last_dur_s": w.last_cal_dur,
+            "next_s": round(rem, 1) if rem is not None else None,
+            "drift_pct": round(float(n.get("shutter_drift_pct", 0.0)), 1),
+            "nuc_drift_pct": round(float(n.get("nuc_drift_pct", 0.0)), 1),
+            "warm": bool(n.get("warm"))}

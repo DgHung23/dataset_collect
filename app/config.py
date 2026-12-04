@@ -45,12 +45,14 @@ DEFAULTS: dict[str, Any] = {
     },
     "thermal": {
         "enabled": True,
-        "emissivity": 0.95,
-        "palette": 5,              # index into vendor PALETTES (5 = Inferno)
-        "auto_shutter": True,
         "fail_limit": 60,          # consecutive empty reads before a full reconnect
-        "rotate": 0,
-        "flip": False,
+        # measurement (factory radiometric conversion, see vendor/uti120/processor.py)
+        "emissivity": 0.95,        # 0.10-1.00; fruit skin / leaves ~0.95
+        "ambient_mode": "env",     # env = reflected temperature from the TH10S, manual = ambient_temp
+        "ambient_temp": 22.0,
+        # automatic calibration (shutter closes, image freezes briefly)
+        "auto_shutter": True,      # FPA-drift triggered shutter / NUC (APK logic)
+        "cal_interval": 60,        # periodic shutter once warm: 0 (drift only) / 60 / 120 / 300 / 600 s
         # noise reduction (see devices/thermal_filters.py)
         "destripe": True,          # remove horizontal / vertical line noise
         "destripe_strength": 1.0,
@@ -58,11 +60,33 @@ DEFAULTS: dict[str, Any] = {
         "tff_std": 5,              # vendor motion-adaptive temporal filter (1-200)
         "spatial_sigma": 0.0,      # optional Gaussian smoothing
         "flatfield": True,         # use the captured fixed-pattern map if there is one
-        "shutter_interval_s": 0,   # >0: force a dark-frame refresh this often
-        # color rendering of the saved / displayed image
+        # image
+        "palette": 5,              # index into vendor PALETTES (5 = Inferno)
+        "brightness": 0,           # -20..20 (native formula: +5 grey levels per step)
+        "contrast": 128,           # 64..255, 128 = unity
         "color_mode": "auto",      # auto (1-99 percentile) | fixed
         "color_min": 15.0,
         "color_max": 40.0,
+        "rotate": 0,
+        "flip": False,
+        # live view overlays (preview only, saved images stay clean)
+        "ov_center": True,
+        "ov_extremes": True,
+        "smooth_view": True,       # bicubic upscaling of the preview (off = see real pixels)
+        "probes": [],              # [[x, y], ...] normalised 0..1 in the displayed (rotated) image
+        "roi": None,               # [x0, y0, x1, y1] normalised, or None
+        "iso_enabled": False,      # isotherm highlight in the live view
+        "iso_mode": "above",       # above | below
+        "iso_threshold": 30.0,
+        "iso_color": "#00ff66",
+        # temperature alarm
+        "alarm_enabled": False,
+        "alarm_source": "max",     # center | max | min | mean | roi_mean | roi_max | probe1..probe10
+        "alarm_high": 40.0,        # None = off
+        "alarm_low": None,
+        "alarm_hyst": 0.5,         # dead band before the alarm clears
+        "alarm_email": True,
+        "alarm_sound": True,       # browser beep while the page is open
     },
     "env": {
         "enabled": True,
@@ -96,12 +120,58 @@ DEFAULTS: dict[str, Any] = {
 }
 
 
+CAL_INTERVALS = (0, 60, 120, 300, 600)
+
+
+def _num(v, lo, hi, default, cast=float):
+    try:
+        return cast(min(hi, max(lo, cast(v))))
+    except (TypeError, ValueError):
+        return default
+
+
+def sanitize_thermal(t: dict) -> dict:
+    """Clamp thermal settings coming from the UI to the ranges the processor supports."""
+    t = dict(t)
+    d = DEFAULTS["thermal"]
+    t["emissivity"] = round(_num(t.get("emissivity"), 0.1, 1.0, d["emissivity"]), 2)
+    t["ambient_temp"] = round(_num(t.get("ambient_temp"), -40, 100, d["ambient_temp"]), 1)
+    t["brightness"] = _num(t.get("brightness"), -20, 20, 0, int)
+    t["contrast"] = _num(t.get("contrast"), 64, 255, 128, int)
+    t["tff_std"] = _num(t.get("tff_std"), 1, 200, 5, int)
+    t["avg_frames"] = _num(t.get("avg_frames"), 1, 32, 4, int)
+    t["palette"] = _num(t.get("palette"), 0, 5, 5, int)
+    if t.get("cal_interval") not in CAL_INTERVALS:
+        t["cal_interval"] = min(CAL_INTERVALS, key=lambda v: abs(v - _num(t.get("cal_interval"), 0, 600, 60)))
+    if t.get("rotate") not in (0, 90, 180, 270):
+        t["rotate"] = 0
+    probes = []
+    for p in t.get("probes") or []:
+        try:
+            x, y = float(p[0]), float(p[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if 0 <= x <= 1 and 0 <= y <= 1:
+            probes.append([round(x, 4), round(y, 4)])
+    t["probes"] = probes[:10]
+    r = t.get("roi")
+    try:
+        x0, y0, x1, y1 = (min(1.0, max(0.0, float(v))) for v in r)  # type: ignore[union-attr]
+        t["roi"] = [round(min(x0, x1), 4), round(min(y0, y1), 4), round(max(x0, x1), 4), round(max(y0, y1), 4)]
+    except (TypeError, ValueError):
+        t["roi"] = None
+    for k in ("alarm_high", "alarm_low"):
+        t[k] = None if t.get(k) in (None, "") else _num(t.get(k), -50, 500, None)
+    return t
+
+
 class Settings:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         mkdirs(DATA_DIR)
         stored = read_json(SETTINGS_FILE, {}) or {}
         self._data = deep_merge(DEFAULTS, stored)
+        self._data["thermal"] = sanitize_thermal(self._data["thermal"])
         # env vars fill in blanks the UI has never set
         if not self._data["notify"].get("smtp_user") and os.environ.get("SMTP_USER"):
             self._data["notify"]["smtp_user"] = os.environ["SMTP_USER"]
@@ -123,6 +193,7 @@ class Settings:
             # V4L2 control sets are replaced, not merged (removing a key = back to camera default)
             if isinstance(clean.get("rgb", {}).get("controls"), dict):
                 self._data["rgb"]["controls"] = dict(clean["rgb"]["controls"])
+            self._data["thermal"] = sanitize_thermal(self._data["thermal"])
             atomic_write_json(SETTINGS_FILE, self._data)
             new = copy.deepcopy(self._data)
         changed = [k for k in new if new.get(k) != old.get(k)]

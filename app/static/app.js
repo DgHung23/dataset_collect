@@ -102,15 +102,24 @@ function renderDevices(s) {
   }
 }
 function renderThermal(s) {
-  const m = s.thermal;
+  const m = s.thermal, d = s.devices.thermal, cal = d.calibration || {}, al = s.thermal_alarm || {};
+  $("#cal-badge").hidden = !cal.calibrating;
+  $("#card-thermal").classList.toggle("alarm", !!al.active);
   if (!m) { $("#tstats").innerHTML = ""; $("#colorbar").hidden = true; return; }
   $("#colorbar").hidden = false;
   $("#cb-max").textContent = m.color_max_c != null ? m.color_max_c.toFixed(1) : "";
   $("#cb-min").textContent = m.color_min_c != null ? m.color_min_c.toFixed(1) : "";
-  const c = (v, l) => `<div><b>${v != null ? v.toFixed(1) : "--"}</b> °C<small>${l}</small></div>`;
-  const ff = s.devices.thermal.flatfield || {};
-  $("#tstats").innerHTML = c(m.center_c, "Tâm (○)") + c(m.max_c, "Max (+ trắng)") + c(m.min_c, "Min (+ xanh)") + c(m.mean_c, "Trung bình") +
-    `<div class="wide">FPA ${m.fpa_c}°C · lens ${m.lens_c}°C · dải ${m.range} · ${m.calibrated ? "hiệu chuẩn nhà máy ✓" : "chưa hiệu chuẩn (xấp xỉ)"} · flat-field ${ff.active ? "✓" : "—"}${ff.collecting ? " (đang chụp...)" : ""}</div>`;
+  const c = (v, l, cls = "") => `<div class="${cls}"><b>${v != null ? v.toFixed(1) : "--"}</b> °C<small>${l}</small></div>`;
+  const ff = d.flatfield || {};
+  const extra = [];
+  if (m.roi) extra.push(c(m.roi.mean_c, `ROI (${m.roi.min_c.toFixed(1)}–${m.roi.max_c.toFixed(1)})`, "roi"));
+  (m.probes_c || []).forEach((v, i) => extra.push(c(v, `Điểm P${i + 1}`, "probe")));
+  const alarm = al.active ? `<div class="wide alarm-line">⚠ Cảnh báo: ${esc(al.source)} = ${Number(al.value).toFixed(1)} °C ${al.kind === "high" ? "≥" : "≤"} ${al.limit} °C</div>` : "";
+  $("#tstats").innerHTML = alarm + c(m.center_c, "Tâm (○)") + c(m.max_c, "Max (+ trắng)") + c(m.min_c, "Min (+ xanh)") + c(m.mean_c, "Trung bình") + extra.join("") +
+    `<div class="wide">ε ${m.emissivity ?? "-"} · phản xạ ${m.ambient_c ?? "-"}°C (${m.ambient_src === "TH10S" ? "TH10S" : "tay"}) · FPA ${m.fpa_c}°C · dải ${m.range === "high" ? "cao" : "thấp"} · ${m.calibrated ? "hiệu chuẩn nhà máy ✓" : "chưa hiệu chuẩn (xấp xỉ)"} · flat-field ${ff.active ? "✓" : "—"}${ff.collecting ? " (đang chụp...)" : ""} · hiệu chuẩn: ${calText(cal)}</div>`;
+  if (al.active && S && S.thermal.alarm_sound) beep();
+  renderThermalLive();
+  updateThermalChart();
 }
 
 // ============================================================ live streams
@@ -208,20 +217,24 @@ function fieldHTML(f) {
   const reset = f.def !== undefined ? `<button class="reset" title="Về mặc định (${f.def})" data-reset="${f.def}">↺</button>` : "";
   const hint = f.hint ? `<small>${f.hint}</small>` : "";
   const cls = `f${f.inactive ? " inactive" : ""}`;
+  const tipText = f.tip || TIPS[`${f.sec}.${f.key}`] || "";
+  const dt = tipText ? ` data-tip="${esc(tipText)}"` : "";
   switch (f.type) {
     case "toggle":
-      return `<label class="${cls} toggle"><input type="checkbox" id="${id}" ${data} ${v ? "checked" : ""}> ${f.label}</label>`;
+      return `<label class="${cls} toggle"${dt}><input type="checkbox" id="${id}" ${data} ${v ? "checked" : ""}> ${f.label}</label>`;
     case "range":
-      return `<div class="${cls}"><div class="lab"><span>${f.label}</span><span><output>${fmtVal(v, f)}</output> ${reset}</span></div>
+      return `<div class="${cls}"${dt}><div class="lab"><span>${f.label}</span><span><output>${fmtVal(v, f)}</output> ${reset}</span></div>
         <input type="range" id="${id}" ${data} min="${f.min}" max="${f.max}" step="${f.step || 1}" value="${v}">${hint}</div>`;
     case "select":
-      return `<label class="${cls}">${f.label}<select id="${id}" ${data}>${f.options.map(([k, l]) => `<option value="${esc(k)}" ${String(k) === String(v) ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>${hint}</label>`;
+      return `<label class="${cls}"${dt}>${f.label}<select id="${id}" ${data}>${f.options.map(([k, l]) => `<option value="${esc(k)}" ${String(k) === String(v) ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>${hint}</label>`;
     case "seg":
-      return `<div class="${cls}"><span>${f.label}</span><div class="seg" ${data}>${f.options.map(([k, l]) => `<button type="button" data-v="${esc(k)}" class="${String(k) === String(v) ? "on" : ""}">${l}</button>`).join("")}</div>${hint}</div>`;
+      return `<div class="${cls}"${dt}><span>${f.label}</span><div class="seg" ${data}>${f.options.map(([k, l]) => `<button type="button" data-v="${esc(k)}" class="${String(k) === String(v) ? "on" : ""}">${l}</button>`).join("")}</div>${hint}</div>`;
     case "number":
-      return `<label class="${cls}">${f.label}<input type="number" id="${id}" ${data} value="${v ?? ""}" min="${f.min ?? ""}" max="${f.max ?? ""}" step="${f.step || "any"}">${hint}</label>`;
+      return `<label class="${cls}"${dt}>${f.label}<input type="number" id="${id}" ${data} value="${v ?? ""}" min="${f.min ?? ""}" max="${f.max ?? ""}" step="${f.step || "any"}">${hint}</label>`;
+    case "color":
+      return `<label class="${cls}"${dt}>${f.label}<input type="color" id="${id}" ${data} value="${esc(v || "#00ff66")}">${hint}</label>`;
     default:
-      return `<label class="${cls}">${f.label}<input id="${id}" ${data} value="${esc(Array.isArray(v) ? v.join(", ") : v ?? "")}" placeholder="${esc(f.ph || "")}">${hint}</label>`;
+      return `<label class="${cls}"${dt}>${f.label}<input id="${id}" ${data} value="${esc(Array.isArray(v) ? v.join(", ") : v ?? "")}" placeholder="${esc(f.ph || "")}">${hint}</label>`;
   }
 }
 function fmtVal(v, f) { return f.fmt ? f.fmt(Number(v)) : v; }
@@ -295,7 +308,8 @@ async function renderRgbCfg() {
     const value = saved[c.name] !== undefined ? saved[c.name] : c.value;
     if (c.type === "menu") return F("select", "v4l2", c.name, label, { options: Object.entries(c.menu), value, cast: Number, inactive: c.inactive });
     if (c.type === "bool") return F("toggle", "v4l2", c.name, label, { value: !!value, inactive: c.inactive });
-    return F("range", "v4l2", c.name, label, { min: c.min, max: c.max, step: c.step || 1, value, def: c.default, inactive: c.inactive });
+    return F("range", "v4l2", c.name, label, { min: c.min, max: c.max, step: c.step || 1, value, def: c.default, inactive: c.inactive,
+      tip: TIPS[`v4l2.${c.name}`] || `Thông số '${c.name}' của webcam (${c.min}…${c.max}, mặc định ${c.default}). Áp dụng ngay.` });
   });
   const hasExp = info.controls.some((c) => c.name === "auto_exposure");
   const quick = `<div class="cfg-foot" style="margin-top:10px">
@@ -336,14 +350,43 @@ function rgbDefaults() {
 }
 
 // ------------------------------------------------------------ thermal cfg
+// Options modelled on the reference UTi120 web viewer (collect_dataset/uti120/web):
+// emissivity presets + reflected temperature, brightness / contrast, overlays, probe points,
+// ROI, isotherm, temperature alarm, calibration interval with countdown.
+const EMISS_PRESETS = [
+  ["", "Tuỳ chỉnh"], ["0.95", "Trái cây / rau củ (vỏ) ≈ 0.95"], ["0.96", "Lá cây ≈ 0.96"], ["0.95|w", "Nước 0.95"],
+  ["0.98", "Da người 0.98"], ["0.97", "Băng / tuyết 0.97"], ["0.95|c", "Bê tông 0.95"], ["0.93", "Gạch đỏ / giấy 0.93"],
+  ["0.90", "Gỗ bào / vải 0.90"], ["0.92", "Kính / đất 0.92"], ["0.95|r", "Cao su / nhựa đen 0.95"], ["0.94", "Sơn mờ 0.94"],
+  ["0.79", "Thép oxy hoá 0.79"], ["0.77", "Nhôm anod hoá 0.77"], ["0.65", "Đồng oxy hoá 0.65"], ["0.59", "Thép không gỉ 0.59"],
+  ["0.10", "Kim loại bóng 0.10"],
+];
+const CAL_OPTS = [[0, "Chỉ khi cảm biến trôi nhiệt"], [60, "Mỗi 1 phút (mặc định)"], [120, "Mỗi 2 phút"], [300, "Mỗi 5 phút"], [600, "Mỗi 10 phút"]];
+const IMAGE_DEFAULTS = { brightness: 0, contrast: 128, palette: 5, color_mode: "auto", smooth_view: true };
+
+function cgroup(id, title, fields, extra = "", note = "") {
+  const open = localStorage.getItem("grp-" + id) !== "0";
+  return `<details class="grp" data-grp="${id}" ${open ? "open" : ""}><summary>${title}</summary>${note ? `<p>${note}</p>` : ""}
+    ${fields.length ? `<div class="fields">${fields.map(fieldHTML).join("")}</div>` : ""}${extra}</details>`;
+}
+const numOrNull = (v) => (v === "" || v == null ? null : Number(v));
+
 function renderThermalCfg() {
   const box = $("#cfg-thermal");
-  const t = S.thermal;
+  const t = S.thermal, m = (ST && ST.thermal) || {};
+  const presetVal = (EMISS_PRESETS.find(([k]) => k && Number(k.split("|")[0]) === t.emissivity) || [""])[0];
+  const meas = [
+    F("select", "thermal", "_preset", "Vật liệu (hệ số phát xạ)", { options: EMISS_PRESETS, value: presetVal }),
+    F("range", "thermal", "emissivity", "Phát xạ ε", { min: 0.1, max: 1, step: 0.01, def: 0.95, fmt: (v) => v.toFixed(2) }),
+    F("seg", "thermal", "ambient_mode", "Nhiệt độ phản xạ / môi trường", { options: [["env", "Từ TH10S"], ["manual", "Nhập tay"]],
+      hint: m.ambient_c != null ? `Đang dùng ${m.ambient_c} °C (${m.ambient_src === "TH10S" ? "cảm biến TH10S" : "nhập tay"})` : "" }),
+    F("number", "thermal", "ambient_temp", "Nhiệt độ nhập tay (°C)", { step: 0.5, inactive: t.ambient_mode === "env" }),
+  ];
   const noise = [
     F("toggle", "thermal", "destripe", "Lọc sọc ngang / dọc"),
     F("range", "thermal", "destripe_strength", "Độ mạnh lọc sọc", { min: 0, max: 1.5, step: 0.1, def: 1.0, fmt: (v) => v.toFixed(1) }),
     F("range", "thermal", "avg_frames", "Trung bình theo thời gian", { min: 1, max: 16, step: 1, def: 4, fmt: (v) => v === 1 ? "tắt" : `${v} khung` }),
-    F("range", "thermal", "tff_std", "Lọc thời gian (TFF hãng)", { min: 1, max: 60, step: 1, def: 5 }),
+    F("range", "thermal", "tff_std", "Lọc nhiễu thời gian (TFF hãng)", { min: 1, max: 200, step: 1, def: 5,
+      hint: "Cao → mịn hơn với cảnh tĩnh, vật chuyển động có thể bị nhoè" }),
     F("range", "thermal", "spatial_sigma", "Làm mịn không gian", { min: 0, max: 1.5, step: 0.1, def: 0, fmt: (v) => v ? v.toFixed(1) : "tắt" }),
     F("toggle", "thermal", "flatfield", "Dùng bản đồ flat-field"),
   ];
@@ -352,41 +395,262 @@ function renderThermalCfg() {
     <button class="sm" onclick="flatfield()" title="Hướng camera vào bề mặt nhiệt độ đồng đều (tường, tấm bìa) rồi bấm">📷 Chụp flat-field</button>
     <button class="sm ghost" onclick="thermal('flatfield_clear')">Xoá</button>
     <span>${ff.active ? "Đang dùng flat-field" : "Chưa có flat-field"}${ff.status ? ` · ${esc(ff.status)}` : ""}</span></div>`;
-  const disp = [
+  const image = [
     F("select", "thermal", "palette", "Bảng màu", { options: PALETTES, cast: Number }),
-    F("seg", "thermal", "color_mode", "Thang màu", { options: [["auto", "Tự động"], ["fixed", "Cố định"]],
+    F("range", "thermal", "brightness", "Độ sáng", { min: -20, max: 20, step: 1, def: 0 }),
+    F("range", "thermal", "contrast", "Độ tương phản", { min: 64, max: 255, step: 1, def: 128 }),
+    F("seg", "thermal", "color_mode", "Dải màu", { options: [["auto", "Tự động"], ["fixed", "Cố định"]],
       hint: "Cố định → màu của ảnh lưu so sánh được theo thời gian" }),
     F("number", "thermal", "color_min", "Min (°C)", { step: 0.5, inactive: t.color_mode !== "fixed" }),
     F("number", "thermal", "color_max", "Max (°C)", { step: 0.5, inactive: t.color_mode !== "fixed" }),
-  ];
-  const fromNow = `<div class="cfg-foot" style="margin-top:10px"><button class="sm" onclick="colorFromFrame()">Lấy min/max từ khung hiện tại</button></div>`;
-  const meas = [
-    F("range", "thermal", "emissivity", "Độ phát xạ (emissivity)", { min: 0.5, max: 1, step: 0.01, def: 0.95, fmt: (v) => v.toFixed(2), hint: "Vỏ trái cây ≈ 0.95" }),
-    F("toggle", "thermal", "auto_shutter", "Tự động shutter / NUC theo nhiệt độ cảm biến"),
-    F("number", "thermal", "shutter_interval_s", "Shutter định kỳ (giây, 0 = tự động)", { min: 0, step: 10 }),
     F("seg", "thermal", "rotate", "Xoay", { options: ROT }),
     F("toggle", "thermal", "flip", "Lật ngang"),
+    F("toggle", "thermal", "smooth_view", "Làm mịn ảnh xem trực tiếp (nội suy)"),
+  ];
+  const imgx = `<div class="cfg-foot" style="margin-top:10px"><button class="sm" onclick="colorFromFrame()">🔒 Khoá dải màu hiện tại</button>
+    <button class="sm ghost" onclick="thermalImageDefaults()">Khôi phục mặc định hình ảnh</button></div>`;
+  const ov = [
+    F("toggle", "thermal", "ov_center", "Tâm ngắm (○)"),
+    F("toggle", "thermal", "ov_extremes", "Điểm nóng / lạnh nhất (+)"),
+  ];
+  const ovx = `<div id="th-probes" class="probes"></div>
+    <div class="cfg-foot" style="margin-top:8px"><button class="sm ghost" onclick="clearProbes()">Xoá mọi điểm đo</button>
+    <button class="sm ghost" onclick="clearRoi()">Xoá vùng ROI</button></div>`;
+  const iso = [
+    F("toggle", "thermal", "iso_enabled", "Bật tô vùng theo ngưỡng"),
+    F("seg", "thermal", "iso_mode", "Tô vùng", { options: [["above", "Trên ngưỡng"], ["below", "Dưới ngưỡng"]] }),
+    F("number", "thermal", "iso_threshold", "Ngưỡng (°C)", { step: 0.5 }),
+    F("color", "thermal", "iso_color", "Màu tô"),
+  ];
+  const nProbes = (t.probes || []).length;
+  const alarmSrc = [["center", "Tâm"], ["max", "Cao nhất"], ["min", "Thấp nhất"], ["mean", "Trung bình"],
+    ["roi_mean", "ROI trung bình"], ["roi_max", "ROI cao nhất"], ...Array.from({ length: nProbes }, (_, i) => [`probe${i + 1}`, `Điểm đo P${i + 1}`])];
+  const alarm = [
+    F("toggle", "thermal", "alarm_enabled", "Bật cảnh báo nhiệt độ"),
+    F("select", "thermal", "alarm_source", "Nguồn đo", { options: alarmSrc }),
+    F("number", "thermal", "alarm_high", "Quá cao ≥ (°C, trống = tắt)", { step: 0.5, cast: numOrNull }),
+    F("number", "thermal", "alarm_low", "Quá thấp ≤ (°C, trống = tắt)", { step: 0.5, cast: numOrNull }),
+    F("number", "thermal", "alarm_hyst", "Độ trễ (°C)", { min: 0, step: 0.1 }),
+    F("toggle", "thermal", "alarm_email", "Gửi email"),
+    F("toggle", "thermal", "alarm_sound", "Phát âm thanh trên trình duyệt"),
+  ];
+  const cam = [
+    F("toggle", "thermal", "auto_shutter", "Tự hiệu chuẩn khi cảm biến trôi nhiệt (FPA)"),
+    F("select", "thermal", "cal_interval", "Hiệu chuẩn định kỳ khi đã ấm máy", { options: CAL_OPTS, cast: Number }),
     F("toggle", "thermal", "enabled", "Bật camera"),
   ];
-  box.innerHTML = group("Giảm nhiễu", noise, ffx,
-    "Nhiễu sọc là nhiễu đặc trưng của cảm biến vi nhiệt kế (microbolometer). Lọc sọc + trung bình 4 khung giảm sọc ~0.09 → <0.02 °C mà không làm mờ chi tiết. Raw Y16 luôn được lưu nguyên gốc.") +
-    group("Hiển thị & màu ảnh lưu", disp, fromNow) + group("Đo & hiệu chỉnh", meas) + foot("thermal");
-  bindFields(box, [...noise, ...disp, ...meas], (f, v) => {
+  const camx = `<dl class="kv2" id="th-camkv"></dl>
+    <div class="cfg-foot" style="margin-top:8px"><button class="sm" onclick="thermal('shutter')">Hiệu chuẩn màn trập</button>
+    <button class="sm" onclick="thermal('nuc')">NUC đầy đủ</button></div>`;
+  box.innerHTML =
+    cgroup("meas", "Đo nhiệt độ", meas, "", "Hệ số phát xạ và nhiệt độ phản xạ được đưa vào thuật toán hiệu chuẩn của hãng. Vỏ trái cây và lá cây ≈ 0.95–0.96.") +
+    cgroup("noise", "Giảm nhiễu", noise, ffx, "Lọc sọc + trung bình 4 khung giảm nhiễu sọc ~0.09 → ~0.02 °C. File raw Y16 luôn được lưu nguyên gốc.") +
+    cgroup("image", "Hình ảnh", image, imgx) +
+    cgroup("overlay", "Lớp phủ, điểm đo & vùng ROI", ov, ovx,
+      "Trên ảnh nhiệt: <b>nhấp</b> để đặt điểm đo (tối đa 10), <b>kéo</b> để chọn vùng ROI, <b>chuột phải</b> để xoá. Giá trị điểm đo / ROI được ghi vào manifest mỗi lần chụp.") +
+    cgroup("iso", "Đường đẳng nhiệt", iso, "", "Chỉ tô trên ảnh xem trực tiếp, không ảnh hưởng dữ liệu lưu.") +
+    cgroup("alarm", "Cảnh báo nhiệt độ", alarm, "", "Khi vượt ngưỡng: ghi sự kiện vào các phiên đang chạy, gửi email (nếu bật) và báo trên giao diện.") +
+    cgroup("cam", "Camera & hiệu chuẩn", cam, camx,
+      "Mỗi lần hiệu chuẩn, camera đóng màn trập và ảnh đứng ~1–3 giây. Giãn chu kỳ thì ít bị đứng hơn nhưng sai số có thể tăng nhẹ giữa hai lần.") +
+    foot("thermal");
+  $$("details.grp", box).forEach((d) => d.addEventListener("toggle", () => localStorage.setItem("grp-" + d.dataset.grp, d.open ? "1" : "0")));
+  bindFields(box, [...meas, ...noise, ...image, ...ov, ...iso, ...alarm, ...cam], (f, v) => {
+    if (f.key === "_preset") {
+      if (!v) return;
+      const e = Number(String(v).split("|")[0]);
+      patchSetting("thermal", "emissivity", e);
+      const r = $("#f-thermal-emissivity"); r.value = e; r.parentElement.querySelector("output").textContent = e.toFixed(2);
+      return;
+    }
     patchSetting(f.sec, f.key, v);
-    if (f.key === "color_mode") setTimeout(renderThermalCfg, 50);
+    if (f.key === "emissivity") $("#f-thermal-_preset").value = (EMISS_PRESETS.find(([k]) => k && Number(k.split("|")[0]) === v) || [""])[0];
+    if (["color_mode", "ambient_mode"].includes(f.key)) setTimeout(renderThermalCfg, 50);
   });
+  renderThermalLive();
+}
+// parts of the open thermal panel that change every second
+function renderThermalLive() {
+  if ($("#cfg-thermal").hidden || !ST) return;
+  const m = ST.thermal || {}, d = ST.devices.thermal, c = d.calibration || {}, info = d.info || {};
+  const kv = $("#th-camkv");
+  if (kv) {
+    const row = (k, v) => `<dt>${k}</dt><dd>${v}</dd>`;
+    kv.innerHTML = row("Cảm biến FPA", m.fpa_c != null ? `${m.fpa_c} °C` : "—") + row("Màn trập", m.shutter_c != null ? `${m.shutter_c} °C` : "—") +
+      row("Thấu kính", m.lens_c != null ? `${m.lens_c} °C` : "—") + row("Dải đo", m.range === "high" ? "Cao (120–400 °C)" : m.range ? "Thấp (−20–150 °C)" : "—") +
+      row("Hiệu chuẩn tiếp", calText(c)) + row("Đã hiệu chuẩn", `${c.count || 0} lần${c.last_dur_s ? ` · lần cuối ${c.last_dur_s}s` : ""}`) +
+      row("Mẫu máy", esc(info.model || "—")) + row("Số serial", esc(info.serial || "—")) +
+      row("Firmware", esc(info.sw_version ? `hw ${info.hw_version} · sw ${info.sw_version}` : "—"));
+  }
+  const pb = $("#th-probes");
+  if (pb) {
+    const pr = S.thermal.probes || [], vals = m.probes_c || [];
+    const roi = S.thermal.roi ? (m.roi ? `<span class="pchip roi">ROI ${m.roi.mean_c.toFixed(2)} °C <small>(${m.roi.min_c.toFixed(1)}–${m.roi.max_c.toFixed(1)}, σ ${m.roi.std_c})</small>
+      <button class="x" onclick="clearRoi()">✕</button></span>` : `<span class="pchip roi">ROI</span>`) : "";
+    pb.innerHTML = roi + pr.map((p, i) => `<span class="pchip">P${i + 1} <b>${vals[i] != null ? vals[i].toFixed(1) : "--"}</b> °C<button class="x" onclick="removeProbe(${i})">✕</button></span>`).join("") ||
+      `<span class="muted">Chưa có điểm đo / vùng ROI.</span>`;
+  }
+}
+function calText(c) {
+  if (!c) return "—";
+  if (c.calibrating) return `<b class="warn">đang hiệu chuẩn (${c.kind})...</b>`;
+  if (!S.thermal.auto_shutter) return "tự động đang tắt";
+  const parts = [];
+  if (c.next_s != null) parts.push(`định kỳ sau ${Math.round(c.next_s)}s`);
+  else if (S.thermal.cal_interval && !c.warm) parts.push("đang khởi động (≤ 6 phút đầu)");
+  parts.push(`trôi nhiệt ${Math.round(c.drift_pct || 0)}%`);
+  return parts.join(" · ");
 }
 async function flatfield() {
-  if (!confirm("Hướng camera nhiệt vào một bề mặt có nhiệt độ đồng đều (tường, tấm bìa, nắp che) rồi bấm OK.\nCamera sẽ chụp ~2 giây để tạo bản đồ nhiễu cố định.")) return;
+  if (!confirm("Hướng camera nhiệt vào một bề mặt có nhiệt độ đồng đều (tường, tấm bìa, nắp che) rồi bấm OK.\nCamera sẽ chụp ~4 giây để tạo bản đồ nhiễu cố định.")) return;
   await thermal("flatfield");
-  setTimeout(() => { if (!$("#cfg-thermal").hidden) renderThermalCfg(); }, 5000);
+  setTimeout(() => { if (!$("#cfg-thermal").hidden) renderThermalCfg(); }, 6000);
 }
 function colorFromFrame() {
   if (!ST || !ST.thermal) return;
   patchSetting("thermal", "color_mode", "fixed");
-  patchSetting("thermal", "color_min", Math.floor(ST.thermal.min_c));
-  patchSetting("thermal", "color_max", Math.ceil(ST.thermal.max_c));
+  patchSetting("thermal", "color_min", Math.floor(ST.thermal.color_min_c * 2) / 2);
+  patchSetting("thermal", "color_max", Math.ceil(ST.thermal.color_max_c * 2) / 2);
   setTimeout(renderThermalCfg, 50);
+}
+function thermalImageDefaults() {
+  Object.entries(IMAGE_DEFAULTS).forEach(([k, v]) => patchSetting("thermal", k, v));
+  setTimeout(renderThermalCfg, 50);
+}
+function removeProbe(i) { const p = [...(S.thermal.probes || [])]; p.splice(i, 1); patchSetting("thermal", "probes", p); renderThermalLive(); }
+function clearProbes() { patchSetting("thermal", "probes", []); renderThermalLive(); }
+function clearRoi() { patchSetting("thermal", "roi", null); renderThermalLive(); }
+
+// ---------------------------------------- thermal view: probes, ROI, cursor temperature
+const thBox = $(".view.thermal"), thImg = $("#img-thermal");
+function thRect() {
+  const r = thImg.getBoundingClientRect(), nw = thImg.naturalWidth, nh = thImg.naturalHeight;
+  if (!nw || !nh) return null;
+  const k = Math.min(r.width / nw, r.height / nh), w = nw * k, h = nh * k;
+  return { x: r.left + (r.width - w) / 2, y: r.top + (r.height - h) / 2, w, h };
+}
+function thPoint(e, clamp = false) {
+  const R = thRect(); if (!R) return null;
+  let x = (e.clientX - R.x) / R.w, y = (e.clientY - R.y) / R.h;
+  if (clamp) { x = Math.min(1, Math.max(0, x)); y = Math.min(1, Math.max(0, y)); }
+  else if (x < 0 || x > 1 || y < 0 || y > 1) return null;
+  return [x, y];
+}
+let thDrag = null, tmap = null, tmapAt = 0, tmapBusy = false;
+async function thTemps() {
+  if (tmapBusy || (tmap && Date.now() - tmapAt < 400)) return tmap;
+  tmapBusy = true;
+  try {
+    const r = await fetch("/api/thermal/temps", { cache: "no-store" });
+    if (r.ok) { tmap = { w: +r.headers.get("X-Width"), h: +r.headers.get("X-Height"), k: +r.headers.get("X-Scale") || 50, d: new Int16Array(await r.arrayBuffer()) }; tmapAt = Date.now(); }
+  } catch { /* keep last */ } finally { tmapBusy = false; }
+  return tmap;
+}
+function draft(a, b) {
+  let el = $("#roi-draft");
+  if (!a) { if (el) el.remove(); return; }
+  if (!el) { el = document.createElement("div"); el.id = "roi-draft"; thBox.appendChild(el); }
+  const R = thRect(), B = thBox.getBoundingClientRect();
+  const x0 = Math.min(a[0], b[0]), y0 = Math.min(a[1], b[1]), x1 = Math.max(a[0], b[0]), y1 = Math.max(a[1], b[1]);
+  Object.assign(el.style, { left: `${R.x - B.left + x0 * R.w}px`, top: `${R.y - B.top + y0 * R.h}px`, width: `${(x1 - x0) * R.w}px`, height: `${(y1 - y0) * R.h}px` });
+}
+thBox.addEventListener("mousedown", (e) => {
+  if (e.button !== 0 || e.target.closest("button,a")) return;
+  const p = thPoint(e); if (!p) return;
+  e.preventDefault(); thDrag = { a: p, b: p };
+});
+window.addEventListener("mousemove", (e) => {
+  if (thDrag) { thDrag.b = thPoint(e, true); draft(thDrag.a, thDrag.b); }
+});
+window.addEventListener("mouseup", (e) => {
+  if (!thDrag) return;
+  const { a } = thDrag, b = thPoint(e, true) || thDrag.b; thDrag = null; draft(null);
+  if (!S) return;
+  if (Math.hypot(b[0] - a[0], b[1] - a[1]) < 0.025) {
+    const p = [...(S.thermal.probes || [])];
+    if (p.length >= 10) { toast("Tối đa 10 điểm đo", true); return; }
+    p.push([+a[0].toFixed(4), +a[1].toFixed(4)]);
+    patchSetting("thermal", "probes", p); toast(`Đã đặt điểm đo P${p.length}`);
+  } else {
+    patchSetting("thermal", "roi", [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])].map((v) => +v.toFixed(4)));
+    toast("Đã chọn vùng ROI");
+  }
+  renderThermalLive();
+});
+thBox.addEventListener("contextmenu", (e) => {
+  const p = thPoint(e); if (!p || !S) return;
+  e.preventDefault();
+  const pr = S.thermal.probes || [];
+  let best = -1, bd = 0.06;
+  pr.forEach((q, i) => { const d = Math.hypot(q[0] - p[0], q[1] - p[1]); if (d < bd) { bd = d; best = i; } });
+  if (best >= 0) removeProbe(best);
+  else if (S.thermal.roi) clearRoi();
+});
+thBox.addEventListener("mousemove", async (e) => {
+  const p = thPoint(e), tip = $("#tip");
+  if (!p || thDrag) { if (!thDrag) tip.hidden = true; return; }
+  const m = await thTemps();
+  if (!m || !thPoint(e)) return;
+  const x = Math.min(m.w - 1, Math.floor(p[0] * m.w)), y = Math.min(m.h - 1, Math.floor(p[1] * m.h));
+  tip.textContent = `${(m.d[y * m.w + x] / m.k).toFixed(2)} °C\n(${x}, ${y})`;
+  tip.hidden = false;
+  tip.style.left = `${Math.min(e.clientX + 14, innerWidth - 120)}px`; tip.style.top = `${e.clientY + 14}px`;
+});
+thBox.addEventListener("mouseleave", () => { if (!thDrag) $("#tip").hidden = true; });
+
+// -------------------------------------------------- thermal history chart + alarm
+let thMinutes = 15, thHist = [], thFetched = 0;
+$$("#th-range button").forEach((b) => b.addEventListener("click", () => {
+  $$("#th-range button").forEach((x) => x.classList.toggle("on", x === b));
+  thMinutes = Number(b.dataset.m); thFetched = 0;
+}));
+async function updateThermalChart() {
+  if (Date.now() - thFetched < 5000) return;
+  thFetched = Date.now();
+  try { thHist = await api(`/api/thermal/history?minutes=${thMinutes}`); } catch { return; }
+  drawThermalChart();
+}
+function drawThermalChart() {
+  const cv = $("#th-chart"); if (!cv) return;
+  const [g, W, H] = setupCanvas(cv);
+  if (thHist.length < 2) { g.fillStyle = "#8a949d"; g.font = "12px system-ui"; g.fillText("Đang thu thập lịch sử nhiệt độ...", 8, H / 2); return; }
+  const series = [[1, "#f2f2f2", "Tâm"], [2, "#ff6b5b", "Max"], [3, "#5aa4e6", "Min"], [5, "#74c476", "ROI"]];
+  const vals = thHist.flatMap((r) => series.map(([i]) => r[i])).filter((v) => v != null);
+  let lo = Math.min(...vals), hi = Math.max(...vals);
+  if (hi - lo < 1) { const mid = (hi + lo) / 2; lo = mid - 0.5; hi = mid + 0.5; }
+  const t0 = thHist[0][0], t1 = thHist[thHist.length - 1][0], x0 = 36, x1 = W - 6, y0 = 6, y1 = H - 18;
+  for (const [i, col] of series) {
+    g.strokeStyle = col; g.lineWidth = 1.4; g.beginPath(); let first = true, prev = null;
+    for (const r of thHist) {
+      const v = r[i];
+      if (v == null || (prev && r[0] - prev > Math.max(20, (t1 - t0) / 50))) first = true;
+      prev = r[0]; if (v == null) continue;
+      const x = x0 + (r[0] - t0) / Math.max(1, t1 - t0) * (x1 - x0), y = y1 - (v - lo) / (hi - lo) * (y1 - y0);
+      first ? g.moveTo(x, y) : g.lineTo(x, y); first = false;
+    }
+    g.stroke();
+  }
+  const a = S && S.thermal.alarm_enabled ? [S.thermal.alarm_high, S.thermal.alarm_low] : [];
+  g.setLineDash([4, 4]); g.strokeStyle = "#e5604f";
+  for (const v of a) if (v != null && v >= lo && v <= hi) { const y = y1 - (v - lo) / (hi - lo) * (y1 - y0); g.beginPath(); g.moveTo(x0, y); g.lineTo(x1, y); g.stroke(); }
+  g.setLineDash([]);
+  g.font = "11px ui-monospace, Consolas, monospace"; g.fillStyle = "#8a949d";
+  g.fillText(hi.toFixed(1), 0, 14); g.fillText(lo.toFixed(1), 0, y1);
+  g.fillText(fmtClock(t0).slice(0, 5), x0, H - 3); g.textAlign = "right"; g.fillText(fmtClock(t1).slice(0, 5), x1, H - 3);
+  let lx = x1 - 70;
+  for (const [i, col, name] of series.slice().reverse()) {
+    if (!thHist.some((r) => r[i] != null)) continue;
+    g.fillStyle = col; g.fillText(name, lx + 40, 14); lx -= 42;
+  }
+  g.textAlign = "left";
+}
+let audioCtx = null, lastBeep = 0;
+document.addEventListener("pointerdown", () => { if (!audioCtx) try { audioCtx = new AudioContext(); } catch { /* no audio */ } }, { once: true });
+function beep() {
+  if (!audioCtx || Date.now() - lastBeep < 2000) return;
+  lastBeep = Date.now();
+  const o = audioCtx.createOscillator(), gn = audioCtx.createGain();
+  o.frequency.value = 880; gn.gain.value = 0.08; o.connect(gn); gn.connect(audioCtx.destination);
+  o.start(); o.stop(audioCtx.currentTime + 0.25);
 }
 
 // ---------------------------------------------------------------- env cfg
@@ -504,7 +768,11 @@ async function createSession(ev) {
     window: { enabled: f.win_enabled.checked, start: f.win_start.value, end: f.win_end.value },
     rgb_format: f.rgb_format.value, jpg_quality: num("jpg_quality"), sync_tolerance_ms: num("sync_tolerance_ms"),
     env_log_interval_s: num("env_log_interval_s"), retries: num("retries"), require_all: f.require_all.checked,
-    thermal_save: { temp_npy: f.th_temp.checked, raw_npy: f.th_raw.checked, color_png: f.th_color.checked },
+    thermal_save: { temp_npy: f.th_temp.checked, raw_npy: f.th_raw.checked, color_png: f.th_color.checked,
+      tiff: f.th_tiff.checked, csv: f.th_csv.checked, color_scale: num("th_scale"), color_smooth: f.th_smooth.checked,
+      color_overlay: f.th_overlay.checked },
+    thermal_cal_policy: f.thermal_cal_policy.value, thermal_cal_wait_s: num("thermal_cal_wait_s"),
+    thermal_shutter_before: f.thermal_shutter_before.checked,
   };
   const msg = $("#form-msg");
   try {
@@ -815,9 +1083,162 @@ async function delSession(id) {
   catch (e) { toast(e.message, true); }
 }
 
+// ================================================================ hover help
+// One short explanation per adjustable parameter, shown when hovering the control.
+const TIPS = {
+  // RGB stream
+  "rgb.enabled": "Bật/tắt camera RGB. Khi tắt, các phiên ghi bỏ qua nguồn RGB.",
+  "rgb._res": "Kích thước ảnh camera trả về. Lớn hơn = chi tiết hơn nhưng file nặng hơn. Đổi sẽ mở lại camera (~3 giây).",
+  "rgb.fps": "Số khung hình/giây camera gửi về. Chỉ ảnh hưởng tốc độ xem trực tiếp và chế độ ghi liên tục.",
+  "rgb.fourcc": "Định dạng truyền từ camera: MJPG (nén, hỗ trợ độ phân giải cao) hoặc YUYV (không nén, chỉ độ phân giải thấp).",
+  "rgb.rotate": "Xoay ảnh trước khi hiển thị và lưu, dùng khi camera gắn nghiêng/ngược.",
+  "rgb.flip": "Lật gương ngang ảnh trước khi hiển thị và lưu.",
+  // V4L2 controls (names reported by the webcam driver)
+  "v4l2.brightness": "Độ sáng chung của ảnh (cộng thêm mức sáng). Không thay đổi lượng sáng thật mà cảm biến nhận.",
+  "v4l2.contrast": "Độ chênh lệch giữa vùng sáng và vùng tối.",
+  "v4l2.saturation": "Độ đậm của màu. Quá cao làm màu trái cây bị sai lệch.",
+  "v4l2.hue": "Dịch tông màu.",
+  "v4l2.gamma": "Đường cong sáng tối: tăng làm vùng tối sáng lên mà không cháy vùng sáng.",
+  "v4l2.gain": "Khuếch đại tín hiệu cảm biến: ảnh sáng hơn khi thiếu sáng nhưng nhiều hạt nhiễu hơn.",
+  "v4l2.power_line_frequency": "Chống nhấp nháy do đèn điện. Việt Nam dùng điện 50 Hz.",
+  "v4l2.white_balance_temperature": "Nhiệt độ màu (K) của cân bằng trắng. Cố định giá trị này để màu không tự đổi theo ánh sáng trong ngày.",
+  "v4l2.white_balance_automatic": "Tự cân bằng trắng. Nên tắt khi thu dữ liệu theo thời gian để màu nhất quán.",
+  "v4l2.sharpness": "Mức làm nét do camera xử lý. Cao quá sẽ tạo viền giả quanh vật.",
+  "v4l2.backlight_compensation": "Bù sáng khi vật thể ngược sáng.",
+  "v4l2.auto_exposure": "Chế độ phơi sáng. Manual = giữ cố định (khuyến nghị cho dữ liệu theo thời gian), Aperture Priority = camera tự chỉnh.",
+  "v4l2.exposure_time_absolute": "Thời gian phơi sáng (đơn vị 100 µs). Chỉ có tác dụng khi phơi sáng ở chế độ Manual.",
+  "v4l2.exposure_dynamic_framerate": "Cho phép camera giảm FPS khi thiếu sáng để phơi sáng lâu hơn.",
+  "v4l2.focus_automatic_continuous": "Tự lấy nét liên tục.",
+  "v4l2.focus_absolute": "Vị trí lấy nét cố định.",
+  // thermal: measurement
+  "thermal._preset": "Chọn vật liệu để điền nhanh hệ số phát xạ. Trái cây, rau, lá có ε ≈ 0.95–0.96.",
+  "thermal.emissivity": "Hệ số phát xạ ε: khả năng vật thể phát bức xạ nhiệt (0.10–1.00). Sai ε sẽ làm nhiệt độ đo bị lệch; vật càng bóng thì ε càng thấp.",
+  "thermal.ambient_mode": "Nhiệt độ phản xạ (môi trường) dùng để bù phần bức xạ xung quanh bị vật phản lại. 'Từ TH10S' lấy số đo thật của cảm biến môi trường.",
+  "thermal.ambient_temp": "Nhiệt độ môi trường dùng khi chọn 'Nhập tay'.",
+  // thermal: noise
+  "thermal.destripe": "Loại bỏ các sọc ngang/dọc đặc trưng của cảm biến vi nhiệt kế (lệch offset theo hàng/cột). Không làm thay đổi mức nhiệt độ trung bình.",
+  "thermal.destripe_strength": "Mức trừ sọc: 1.0 = trừ toàn bộ phần lệch ước lượng. Giảm xuống nếu thấy chi tiết thật dạng đường thẳng bị mờ.",
+  "thermal.avg_frames": "Lấy trung bình N khung gần nhất: nhiễu hạt giảm theo √N nhưng ảnh phản ứng chậm hơn với vật chuyển động. Bộ đệm được xoá sau mỗi lần hiệu chuẩn.",
+  "thermal.tff_std": "Bộ lọc nhiễu thời gian của hãng: điểm ảnh đứng yên được làm mịn, vùng thay đổi nhanh được giữ nguyên. Giá trị càng cao lọc càng mạnh.",
+  "thermal.spatial_sigma": "Làm mờ Gauss nhẹ trên ảnh nhiệt độ. Giảm nhiễu hạt nhưng mất chi tiết nhỏ; thường để tắt.",
+  "thermal.flatfield": "Trừ bản đồ nhiễu cố định đã chụp trên bề mặt đồng nhiệt (nút 'Chụp flat-field').",
+  // thermal: image
+  "thermal.palette": "Bảng màu giả để hiển thị và lưu ảnh màu. Không ảnh hưởng dữ liệu nhiệt độ (.npy/.tif).",
+  "thermal.brightness": "Độ sáng của ảnh màu (công thức gốc của camera, mỗi bước +5 mức xám). Chỉ ảnh hưởng ảnh màu.",
+  "thermal.contrast": "Độ tương phản của ảnh màu: 128 = giữ nguyên, lớn hơn = tách màu mạnh hơn. Chỉ ảnh hưởng ảnh màu.",
+  "thermal.color_mode": "Tự động: dải màu co giãn theo từng khung (1–99%). Cố định: cùng một màu luôn ứng với cùng một nhiệt độ, nên so sánh ảnh theo thời gian được.",
+  "thermal.color_min": "Nhiệt độ ứng với màu thấp nhất của bảng màu (chế độ Cố định).",
+  "thermal.color_max": "Nhiệt độ ứng với màu cao nhất của bảng màu (chế độ Cố định).",
+  "thermal.rotate": "Xoay ảnh nhiệt (ảnh hiển thị, ảnh lưu và ma trận nhiệt độ) theo hướng gắn camera.",
+  "thermal.flip": "Lật gương ngang ảnh nhiệt và ma trận nhiệt độ.",
+  "thermal.smooth_view": "Nội suy bicubic khi phóng to ảnh xem trực tiếp. Tắt để thấy đúng từng pixel 120×90 của cảm biến.",
+  // thermal: overlays / isotherm / alarm
+  "thermal.ov_center": "Vẽ vòng tròn tại tâm ảnh (giá trị 'Tâm').",
+  "thermal.ov_extremes": "Đánh dấu điểm nóng nhất (+ trắng) và lạnh nhất (+ xanh). Chỉ trên ảnh xem trực tiếp.",
+  "thermal.iso_enabled": "Tô màu các vùng có nhiệt độ trên/dưới ngưỡng để thấy nhanh vùng bất thường. Chỉ trên ảnh xem trực tiếp.",
+  "thermal.iso_mode": "Tô các điểm có nhiệt độ cao hơn hay thấp hơn ngưỡng.",
+  "thermal.iso_threshold": "Nhiệt độ ngưỡng của đường đẳng nhiệt.",
+  "thermal.iso_color": "Màu dùng để tô vùng vượt ngưỡng.",
+  "thermal.alarm_enabled": "Bật theo dõi ngưỡng nhiệt độ: ghi sự kiện, gửi email, báo trên giao diện.",
+  "thermal.alarm_source": "Giá trị được so với ngưỡng: tâm, max/min/trung bình toàn ảnh, vùng ROI hoặc một điểm đo.",
+  "thermal.alarm_high": "Báo động khi giá trị ≥ ngưỡng này. Để trống để tắt.",
+  "thermal.alarm_low": "Báo động khi giá trị ≤ ngưỡng này. Để trống để tắt.",
+  "thermal.alarm_hyst": "Vùng trễ: chỉ hết báo động khi giá trị quay về cách ngưỡng ít nhất bấy nhiêu độ. Tránh báo liên tục khi dao động quanh ngưỡng.",
+  "thermal.alarm_email": "Gửi email khi bắt đầu báo động (tối đa 1 lần mỗi 'Lặp lại cảnh báo sau' trong Cài đặt).",
+  "thermal.alarm_sound": "Phát tiếng bíp trên trình duyệt đang mở trang này khi có báo động.",
+  // thermal: camera
+  "thermal.auto_shutter": "Tự đóng màn trập để hiệu chỉnh lại offset khi nhiệt độ cảm biến (FPA) trôi (logic giống app gốc của hãng). Tắt sẽ làm nhiệt độ sai dần.",
+  "thermal.cal_interval": "Sau 6 phút đầu, camera hiệu chuẩn định kỳ dù không trôi nhiệt. Chu kỳ dài thì ảnh ít bị đứng hơn nhưng sai số có thể tăng nhẹ.",
+  "thermal.enabled": "Bật/tắt camera nhiệt.",
+  // env
+  "env.enabled": "Bật/tắt cảm biến nhiệt độ/độ ẩm TH10S.",
+  "env.poll_interval_s": "Bao lâu đọc cảm biến một lần. Cảm biến cập nhật khoảng 1 lần/giây.",
+  "env.address": "Địa chỉ Modbus của TH10S (mặc định 1).",
+  "env.baud": "Tốc độ truyền RS485, phải trùng với cấu hình cảm biến (mặc định 9600).",
+  "env.port": "Cổng serial của bộ chuyển USB-RS485. 'auto' = tự tìm bộ FTDI.",
+  // system
+  "notify.enabled": "Bật/tắt toàn bộ email thông báo.",
+  "notify.smtp_user": "Tài khoản Gmail dùng để gửi. Mật khẩu ứng dụng nằm trong file .env trên server.",
+  "notify.recipients": "Các địa chỉ nhận email, cách nhau bởi dấu phẩy.",
+  "notify.device_down_grace_s": "Thiết bị phải mất kết nối liên tục bấy nhiêu giây mới gửi email (tránh báo khi rút cắm nhanh).",
+  "notify.repeat_after_min": "Cùng một cảnh báo chỉ gửi lại sau khoảng thời gian này.",
+  "notify.on_session_events": "Gửi email khi phiên bắt đầu, kết thúc, lỗi hoặc tự khôi phục.",
+  "storage.min_free_gb": "Khi dung lượng trống dưới mức này, các phiên tự tạm dừng để không làm đầy ổ đĩa.",
+  "storage.warn_free_gb": "Gửi email cảnh báo khi dung lượng trống dưới mức này.",
+  "watchdog.stale_s": "Thiết bị báo trực tuyến nhưng không có dữ liệu mới trong bấy nhiêu giây thì tự kết nối lại.",
+  "watchdog.exit_on_hang_s": "Luồng đọc thiết bị bị treo quá lâu thì khởi động lại dịch vụ. Docker tự chạy lại và các phiên được khôi phục.",
+  "ui.preview_fps": "Số khung/giây của ảnh xem trực tiếp trên trình duyệt. Không ảnh hưởng dữ liệu ghi.",
+};
+// session form inputs, by name
+const FORM_TIPS = {
+  name: "Tên phiên, được đưa vào tên thư mục dữ liệu.",
+  label: "Nhãn ghi vào từng dòng manifest (ví dụ: tên giống, mức chín).",
+  notes: "Ghi chú tự do, lưu trong session.json và README.txt.",
+  src_rgb: "Thu ảnh từ camera RGB.", src_thermal: "Thu dữ liệu từ camera nhiệt.", src_env: "Ghi nhiệt độ/độ ẩm môi trường (env.csv và từng lần chụp).",
+  interval_s: "Khoảng cách giữa hai lần chụp (giây).",
+  burst_count: "Số ảnh trong mỗi chuỗi chụp liên tiếp.", burst_gap_ms: "Khoảng cách giữa các ảnh trong một chuỗi (ms).",
+  fps_rgb: "Số khung RGB/giây khi ghi liên tục.", fps_thermal: "Số khung nhiệt/giây khi ghi liên tục (tối đa ~10).",
+  stream_rgb_format: "JPG từng khung (dễ dùng cho AI, nặng) hoặc video MKV chia đoạn (nhẹ).",
+  segment_s: "Độ dài mỗi đoạn video / mỗi file dữ liệu nhiệt khi ghi liên tục.",
+  stream_thermal_color_video: "Ghi thêm video ảnh màu nhiệt để xem nhanh (dữ liệu °C vẫn lưu riêng trong .npz).",
+  start_at: "Hẹn giờ bắt đầu. Để trống = bắt đầu ngay.",
+  stop_type: "Điều kiện kết thúc phiên: dừng tay, sau một khoảng thời gian, đủ số lần chụp, hoặc đến một thời điểm.",
+  duration_min: "Phiên tự kết thúc sau số phút này.", count: "Phiên tự kết thúc khi đủ số lần chụp này.", until: "Phiên tự kết thúc vào thời điểm này.",
+  win_enabled: "Chỉ chụp trong khung giờ hằng ngày (ví dụ 06:00–18:00), ngoài giờ thì chờ.",
+  win_start: "Giờ bắt đầu khung chụp hằng ngày.", win_end: "Giờ kết thúc khung chụp hằng ngày.",
+  rgb_format: "JPG (nhỏ, nén có mất mát) hoặc PNG (không mất mát, nặng hơn khoảng 5–10 lần).",
+  jpg_quality: "Chất lượng nén JPG (50–100).",
+  sync_tolerance_ms: "Khung hình của mỗi thiết bị phải nằm trong khoảng lệch này so với thời điểm chụp mới được ghép thành một lần chụp.",
+  env_log_interval_s: "Chu kỳ ghi env.csv. 0 = ghi mọi lần đọc cảm biến.",
+  retries: "Số lần thử lại khi một thiết bị chưa trả dữ liệu trong một lần chụp.",
+  th_temp: "Ma trận nhiệt độ °C (float32, đã lọc nhiễu). Dạng tốt nhất để huấn luyện AI.",
+  th_raw: "Giá trị thô Y16 của cảm biến, chưa lọc và chưa đổi sang °C. Dùng để tự xử lý lại sau này.",
+  th_color: "Ảnh màu giả dạng PNG để xem nhanh.",
+  th_tiff: "TIFF float32: mỗi pixel là °C, kèm metadata (ε, nhiệt độ phản xạ, FPA, thời gian). Mở được bằng ImageJ, QGIS, MATLAB.",
+  th_csv: "Ma trận nhiệt độ dạng CSV, mở được bằng Excel.",
+  th_scale: "Phóng to ảnh màu PNG khi lưu (ảnh gốc của cảm biến là 120×90).",
+  th_smooth: "Nội suy bicubic khi phóng to ảnh màu. Tắt để giữ đúng từng pixel.",
+  th_overlay: "Ghi thời gian, nhiệt độ tâm/max/min và thang màu lên ảnh PNG. Không nên bật nếu dùng ảnh để huấn luyện AI.",
+  thermal_cal_policy: "Khi lần chụp trúng lúc camera nhiệt đang hiệu chuẩn (ảnh đứng): chờ khung mới ổn định, bỏ qua nguồn nhiệt, hoặc dùng khung cuối (có gắn cờ).",
+  thermal_cal_wait_s: "Thời gian chờ tối đa cho một lần hiệu chuẩn.",
+  thermal_shutter_before: "Hiệu chuẩn màn trập ngay trước mỗi lần chụp để nhiệt độ chính xác nhất. Mỗi lần chụp chậm thêm ~2 giây, nên dùng với chu kỳ ≥ 30 giây.",
+  require_all: "Thiếu bất kỳ nguồn nào thì bỏ cả lần chụp (sau khi đã thử lại).",
+};
+const ptip = document.createElement("div");
+ptip.className = "ptip"; ptip.hidden = true; document.body.appendChild(ptip);
+function tipFor(el) {
+  if (el.dataset.tip) return el.dataset.tip;
+  const k = el.querySelector("[data-key]");
+  if (k) return TIPS[`${k.dataset.sec}.${k.dataset.key}`] || "";
+  return "";
+}
+document.addEventListener("mouseover", (e) => {
+  const el = e.target.closest("[data-tip], .f");
+  const text = el ? tipFor(el) : "";
+  if (!text) { ptip.hidden = true; return; }
+  ptip.textContent = text; ptip.hidden = false;
+  const r = el.getBoundingClientRect(), w = Math.min(320, innerWidth - 16);
+  ptip.style.maxWidth = `${w}px`;
+  const left = Math.max(8, Math.min(r.left, innerWidth - w - 8));
+  const below = r.bottom + 6 + ptip.offsetHeight < innerHeight;
+  ptip.style.left = `${left}px`;
+  ptip.style.top = `${below ? r.bottom + 6 : r.top - ptip.offsetHeight - 6}px`;
+});
+document.addEventListener("scroll", () => (ptip.hidden = true), true);
+function applyFormTips() {
+  const form = $("#new-form");
+  for (const [name, text] of Object.entries(FORM_TIPS)) {
+    const inp = form.elements[name];
+    const el = inp && (inp.length && !inp.tagName ? inp[0] : inp);
+    const host = el && (el.closest("label") || el.parentElement);
+    if (host) host.dataset.tip = text;
+  }
+}
+
 // =================================================================== boot
 (async function boot() {
   try { S = await api("/api/settings"); } catch { S = null; }
+  applyFormTips();
   setStreams(true);
   refresh();
   setInterval(refresh, 1000);
@@ -834,7 +1255,7 @@ async function delSession(id) {
       if (!range.start && !range.end && galleryOrder === "desc" && galleryOffset === 0) loadGallery(true);
     } catch { /* next time */ }
   }, 15000);
-  window.addEventListener("resize", () => { drawEnv(); drawTimeline(); });
+  window.addEventListener("resize", () => { drawEnv(); drawTimeline(); drawThermalChart(); });
   const m = location.hash.match(/cfg-(rgb|thermal|env)/);   // deep link: #cfg-thermal opens that panel
   if (m) setTimeout(() => toggleCfg(m[1], document.querySelector(`[data-cfg=${m[1]}]`)), 500);
 })();
