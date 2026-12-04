@@ -229,7 +229,7 @@ class DeviceWorker:
             if self.state == "online":   # left the loop because it was disabled
                 continue
             self._wait_backoff(backoff)
-            backoff = min(backoff * 2, 30.0)
+            backoff = min(backoff * 2, 10.0)  # re-plugged devices come back within ~10 s
         self._go_down("stopped")
         self.close()
 

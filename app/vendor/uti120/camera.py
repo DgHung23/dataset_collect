@@ -20,6 +20,23 @@ __all__ = ["UTi120Camera"]
 
 logger = logging.getLogger(__name__)
 
+
+# --- local modification (fruit_collect) -------------------------------------
+# pyusb keeps ONE libusb context for the whole process. libusb only learns about
+# re-plugged devices through udev/netlink hotplug events, which never reach a
+# Docker container, so after an unplug/replug the old context never sees the
+# camera again. A fresh context does a full sysfs scan on creation.
+def _fresh_backend():
+    import usb.backend.libusb1 as _lb
+    if _lb.get_backend() is None:          # loads libusb + prototypes once
+        return None
+    return _lb._LibUSB(_lb._lib)
+
+
+def _find_camera():
+    return usb.core.find(idVendor=USB_VID, idProduct=USB_PID, backend=_fresh_backend())
+# -----------------------------------------------------------------------------
+
 from .constants import (
     USB_VID, USB_PID, FRAME_SIZE, BULK_CHUNK_SIZE, BULK_TIMEOUT_MS,
     BULK_MAX_ITERS, FUNC_WRITE_REG, FUNC_READ_REG, FUNC_SENSOR_CMD,
@@ -47,30 +64,17 @@ class UTi120Camera:
         """Find the UTi120 camera by VID:PID and connect."""
         logger.info("Searching for UTi120 camera...")
 
-        self.dev = usb.core.find(idVendor=USB_VID, idProduct=USB_PID)
-        if self.dev is None:
-            # Fallback: scan for devices with matching interface layout
-            for dev in usb.core.find(find_all=True):
-                try:
-                    cfg = dev.get_active_configuration()
-                except usb.core.USBError:
-                    try:
-                        dev.set_configuration()
-                        cfg = dev.get_active_configuration()
-                    except usb.core.USBError:
-                        continue
-                if cfg.bNumInterfaces >= 2:
-                    self.dev = dev
-                    break
-
+        # local modification: the upstream fallback grabbed ANY USB device with
+        # >= 2 interfaces (e.g. the UVC webcam) and reconfigured it - removed.
+        self.dev = _find_camera()
         if self.dev is None:
             logger.warning("No UTi120 camera found. Connected USB devices:")
-            for dev in usb.core.find(find_all=True):
+            for dev in usb.core.find(find_all=True, backend=_fresh_backend()):
                 try:
                     product = usb.util.get_string(dev, dev.iProduct) if dev.iProduct else "?"
                 except (usb.core.USBError, ValueError):
                     product = "?"
-                logger.warning("  %04x:%04x - %s", dev.idVendor, dev.idProduct, product)
+                logger.debug("  %04x:%04x - %s", dev.idVendor, dev.idProduct, product)
             return False
 
         logger.info("Found camera: %04x:%04x", self.dev.idVendor, self.dev.idProduct)
@@ -79,7 +83,7 @@ class UTi120Camera:
         try:
             self.dev.reset()
             time.sleep(0.5)
-            self.dev = usb.core.find(idVendor=USB_VID, idProduct=USB_PID)
+            self.dev = _find_camera()
             if self.dev is None:
                 logger.error("Camera lost after USB reset!")
                 return False
@@ -167,13 +171,13 @@ class UTi120Camera:
         for attempt in range(1, max_attempts + 1):
             logger.info("Reconnect attempt %d/%d...", attempt, max_attempts)
             time.sleep(delay)
-            self.dev = usb.core.find(idVendor=USB_VID, idProduct=USB_PID)
+            self.dev = _find_camera()
             if self.dev is None:
                 continue
             try:
                 self.dev.reset()
                 time.sleep(0.5)
-                self.dev = usb.core.find(idVendor=USB_VID, idProduct=USB_PID)
+                self.dev = _find_camera()
                 if self.dev is None:
                     continue
             except usb.core.USBError:
