@@ -69,6 +69,7 @@ async function refresh() {
   catch { $("#chips").innerHTML = `<span class="chip"><span class="dot error"></span>Mất kết nối tới server – đang thử lại</span>`; return; }
   ST = s;
   $("#clock").textContent = `${fmtDate(Date.now() / 1000)} · ${fmtClock(Date.now() / 1000)}`;
+  if (cfgDev) $("#cfgpanel-dot").className = `dot ${s.devices[cfgDev].state}`;
   renderChips(s); renderDevices(s); renderEnv(s); renderThermal(s); renderActive(s.sessions);
 }
 function renderChips(s) {
@@ -272,16 +273,67 @@ const defaultChange = (f, v) => patchSetting(f.sec, f.key, v);
 const group = (title, fields, extra = "", note = "") =>
   `<div class="grp"><b>${title}</b>${note ? `<p>${note}</p>` : ""}<div class="fields">${fields.map(fieldHTML).join("")}</div>${extra}</div>`;
 
-$$(".cfg-btn").forEach((b) => b.addEventListener("click", () => toggleCfg(b.dataset.cfg, b)));
-function toggleCfg(dev, btn) {
-  const box = $(`#cfg-${dev}`);
-  const open = box.hidden;
-  box.hidden = !open;
-  btn.classList.toggle("on", open);
-  if (open) ({ rgb: renderRgbCfg, thermal: renderThermalCfg, env: renderEnvCfg })[dev]();
+// Config lives in a docked side panel (not inside the cards): the page shrinks next to it,
+// the panel scrolls on its own, so the live preview stays in view while adjusting.
+const CFG_TITLES = { rgb: "Camera RGB", thermal: "Camera nhiệt", env: "Cảm biến TH10S" };
+const CFG_RENDER = () => ({ rgb: renderRgbCfg, thermal: renderThermalCfg, env: renderEnvCfg });
+let cfgDev = null;
+$$(".cfg-btn").forEach((b) => b.addEventListener("click", () => toggleCfg(b.dataset.cfg)));
+$$("#cfgpanel-tabs button").forEach((b) => b.addEventListener("click", () => openCfg(b.dataset.dev)));
+function toggleCfg(dev) { if (cfgDev === dev) closeCfg(); else openCfg(dev); }
+function openCfg(dev) {
+  cfgDev = dev;
+  const panel = $("#cfgpanel");
+  ["rgb", "thermal", "env"].forEach((d) => {
+    $(`#cfg-${d}`).hidden = d !== dev;
+    const card = $(`#card-${d}`);
+    if (card) card.classList.toggle("configuring", d === dev);
+  });
+  $$(".cfg-btn").forEach((x) => x.classList.toggle("on", x.dataset.cfg === dev));
+  $$("#cfgpanel-tabs button").forEach((x) => x.classList.toggle("on", x.dataset.dev === dev));
+  $("#cfgpanel-title").textContent = CFG_TITLES[dev];
+  if (ST) $("#cfgpanel-dot").className = `dot ${ST.devices[dev].state}`;
+  panel.classList.add("on"); panel.setAttribute("aria-hidden", "false");
+  document.body.classList.add("cfg-open");
+  CFG_RENDER()[dev]();
+  $(".cfgpanel-body").scrollTop = 0;
+  setTimeout(() => {      // layout changed: redraw canvases and bring the device into view
+    drawEnv(); drawThermalChart(); drawTimeline();
+    const card = $(`#card-${dev}`), r = card.getBoundingClientRect();
+    const top = $(".topbar").offsetHeight + 10;
+    if (r.top < top || r.top > innerHeight * 0.45) window.scrollTo({ top: window.scrollY + r.top - top, behavior: "smooth" });
+  }, 260);
 }
-const foot = (dev) => `<div class="cfg-foot"><span class="saved-flag saved"></span><div class="spacer"></div>
-  <button class="ghost sm" onclick="toggleCfg('${dev}', document.querySelector('[data-cfg=${dev}]'))">Đóng</button></div>`;
+function closeCfg() {
+  if (!cfgDev) return;
+  cfgDev = null;
+  $("#cfgpanel").classList.remove("on"); $("#cfgpanel").setAttribute("aria-hidden", "true");
+  document.body.classList.remove("cfg-open");
+  ["rgb", "thermal", "env"].forEach((d) => { $(`#cfg-${d}`).hidden = true; $(`#card-${d}`).classList.remove("configuring"); });
+  $$(".cfg-btn").forEach((x) => x.classList.remove("on"));
+  setTimeout(() => { drawEnv(); drawThermalChart(); drawTimeline(); }, 260);
+}
+(function panelResize() {
+  const w = Number(localStorage.getItem("cfgpanel-w")) || 460;
+  document.documentElement.style.setProperty("--cfgw", `${w}px`);
+  let drag = false;
+  $("#cfgpanel-grip").addEventListener("mousedown", (e) => { drag = true; e.preventDefault(); document.body.classList.add("resizing"); });
+  window.addEventListener("mousemove", (e) => {
+    if (!drag) return;
+    const nw = Math.round(Math.min(Math.max(innerWidth - e.clientX, 340), innerWidth * 0.6));
+    document.documentElement.style.setProperty("--cfgw", `${nw}px`);
+  });
+  window.addEventListener("mouseup", () => {
+    if (!drag) return;
+    drag = false; document.body.classList.remove("resizing");
+    localStorage.setItem("cfgpanel-w", parseInt(getComputedStyle(document.documentElement).getPropertyValue("--cfgw")));
+    drawEnv(); drawThermalChart(); drawTimeline();
+  });
+})();
+const foot = () => "";
+function syncTopbar() { document.documentElement.style.setProperty("--toph", `${$(".topbar").offsetHeight}px`); }
+window.addEventListener("resize", syncTopbar);
+syncTopbar();
 
 // ---------------------------------------------------------------- RGB cfg
 async function renderRgbCfg() {
@@ -742,7 +794,10 @@ function openDrawer(name) {
   if (name === "new") updateFormVisibility();
 }
 function closeDrawer() { $$(".drawer").forEach((d) => d.classList.remove("on")); $("#scrim").classList.remove("on"); }
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawer(); });
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  if ($(".drawer.on")) closeDrawer(); else closeCfg();
+});
 
 // ----------------------------------------------------------- new session
 function updateFormVisibility() {
@@ -1257,5 +1312,5 @@ function applyFormTips() {
   }, 15000);
   window.addEventListener("resize", () => { drawEnv(); drawTimeline(); drawThermalChart(); });
   const m = location.hash.match(/cfg-(rgb|thermal|env)/);   // deep link: #cfg-thermal opens that panel
-  if (m) setTimeout(() => toggleCfg(m[1], document.querySelector(`[data-cfg=${m[1]}]`)), 500);
+  if (m) setTimeout(() => openCfg(m[1]), 500);
 })();

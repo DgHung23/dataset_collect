@@ -214,3 +214,32 @@ dl.kv2 dd { margin: 0; font-variant-numeric: tabular-nums; }
 .ptip { position: fixed; z-index: 200; background: #1d2328; color: var(--text); border: 1px solid var(--line2); border-radius: 8px; padding: 7px 10px; font-size: 12px; line-height: 1.45; box-shadow: 0 6px 20px #0008; pointer-events: none; white-space: normal; }
 .f[data-tip] > span:first-child, .f[data-tip] .lab > span:first-child, label.f[data-tip], [data-tip].check { cursor: help; }
 .f[data-tip] .lab > span:first-child, .f[data-tip] > span:first-child { text-decoration: underline dotted #6b757e; text-underline-offset: 3px; }
+
+/* ---------- docked config panel (non-modal; the page shrinks beside it) */
+:root { --cfgw: 460px; --toph: 60px; }
+.cfgpanel { position: fixed; top: var(--toph); right: 0; bottom: 0; width: var(--cfgw); z-index: 30; display: flex; flex-direction: column;
+  background: var(--card); border-left: 1px solid var(--line2); box-shadow: -10px 0 30px #0006;
+  transform: translateX(105%); transition: transform .22s ease; }
+.cfgpanel.on { transform: none; }
+.cfgpanel-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px 10px 16px; border-bottom: 1px solid var(--line); }
+.cfgpanel-head h3 { margin: 0; font-size: 15px; white-space: nowrap; }
+.cfgpanel-head .saved { font-size: 12px; white-space: nowrap; }
+.cfgpanel-body { flex: 1; overflow-y: auto; padding: 12px 14px 30px; overscroll-behavior: contain; }
+.cfgpanel-body .cfg { margin-top: 0; border-top: 0; padding-top: 0; }
+.cfgpanel-grip { position: absolute; left: -4px; top: 0; bottom: 0; width: 8px; cursor: ew-resize; }
+.cfgpanel-grip:hover, body.resizing .cfgpanel-grip { background: linear-gradient(90deg, transparent 3px, var(--accent) 3px, var(--accent) 5px, transparent 5px); }
+body.resizing { cursor: ew-resize; user-select: none; }
+body.resizing .cfgpanel, body.resizing main { transition: none; }
+main { transition: margin-right .22s ease; }
+body.cfg-open main { margin-right: var(--cfgw); max-width: none; }
+/* with the panel open there is less room: two device columns, sessions / env below */
+body.cfg-open .console { grid-template-columns: 1fr 1fr; }
+body.cfg-open .side { grid-column: 1 / -1; display: grid !important; grid-template-columns: 1fr 1fr; }
+.card.configuring { border-color: var(--accent); box-shadow: 0 0 0 1px #74c47655; }
+.cfg-btn.on { color: var(--accent); border-color: var(--accent); }
+@media (max-width: 1000px) {
+  .cfgpanel { top: auto; left: 0; width: auto; height: 52vh; border-left: 0; border-top: 1px solid var(--line2); transform: translateY(105%); }
+  .cfgpanel-grip { display: none; }
+  body.cfg-open main { margin-right: 0; padding-bottom: 54vh; }
+  body.cfg-open .console, body.cfg-open .side { grid-template-columns: 1fr; }
+}

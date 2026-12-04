@@ -31,7 +31,6 @@
       </div>
       <div class="view"><img id="img-rgb" alt=""><div class="nosignal" id="ns-rgb">Đang kết nối...</div>
         <div class="badge-tl" id="ts-rgb"></div></div>
-      <div class="cfg" id="cfg-rgb" hidden></div>
     </article>
 
     <article class="card dev-card" id="card-thermal">
@@ -53,7 +52,6 @@
       <div class="th-chart-head"><small>Nhiệt độ theo thời gian</small><div class="spacer"></div>
         <div class="seg" id="th-range"><button data-m="5">5 phút</button><button data-m="15" class="on">15 phút</button><button data-m="60">1 giờ</button><button data-m="1440">24 giờ</button></div></div>
       <canvas id="th-chart"></canvas>
-      <div class="cfg" id="cfg-thermal" hidden></div>
     </article>
 
     <div class="side">
@@ -70,7 +68,6 @@
         </div>
         <div class="seg" id="env-range"><button data-m="60" class="on">1 giờ</button><button data-m="360">6 giờ</button><button data-m="1440">24 giờ</button></div>
         <canvas id="env-chart"></canvas>
-        <div class="cfg" id="cfg-env" hidden></div>
       </article>
 
       <article class="card" id="card-sessions">
@@ -92,6 +89,22 @@
     </div>
   </section>
 </main>
+
+<!-- device configuration: docked, non-modal panel; the page shrinks so the live preview stays visible -->
+<aside class="cfgpanel" id="cfgpanel" aria-hidden="true">
+  <div class="cfgpanel-grip" id="cfgpanel-grip" title="Kéo để đổi độ rộng"></div>
+  <div class="cfgpanel-head">
+    <span class="dot" id="cfgpanel-dot"></span><h3 id="cfgpanel-title">Cấu hình</h3><div class="spacer"></div>
+    <span class="saved-flag saved"></span>
+    <div class="seg" id="cfgpanel-tabs"><button data-dev="rgb">RGB</button><button data-dev="thermal">Nhiệt</button><button data-dev="env">TH10S</button></div>
+    <button class="ghost icon" onclick="closeCfg()" title="Đóng (Esc)">✕</button>
+  </div>
+  <div class="cfgpanel-body">
+    <div class="cfg" id="cfg-rgb" hidden></div>
+    <div class="cfg" id="cfg-thermal" hidden></div>
+    <div class="cfg" id="cfg-env" hidden></div>
+  </div>
+</aside>
 
 <!-- ======================= DRAWERS ======================= -->
 <div class="scrim" id="scrim" onclick="closeDrawer()"></div>
