@@ -1,0 +1,12 @@
+# secrets / local notes - never commit
+.env
+inf.txt
+*.secret
+
+# runtime data
+/data/
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/

@@ -1,0 +1,941 @@
+"""Recording sessions.
+
+A session is one folder under DATASET_DIR:
+
+    <id>/
+      session.json          config + live state (atomic writes)
+      manifest.csv          one row per synchronized capture (snapshot/interval/burst)
+      env.csv               continuous temperature / humidity log for the whole session
+      events.log            human readable log: start, pauses, device problems, resumes
+      rgb/                  000001.jpg ...
+      thermal/              000001_temp.npy (float32 °C), 000001_raw.npy (uint16 Y16), 000001_color.png
+      stream/               (stream mode) rgb frames / video segments, thermal chunks, index CSVs
+
+Modes
+  snapshot  capture only when triggered (button, Space key, API)
+  interval  one synchronized capture every N seconds (time-lapse)
+  burst     K captures spaced M ms apart, repeated every N seconds (sequence)
+  stream    continuous recording of every source at a target FPS
+
+Failover
+  * state + counters are persisted; on service start every session that was
+    running / scheduled / waiting is resumed (indices continue from manifest)
+  * a missing device only skips that source (or the whole capture with
+    require_all) and is retried; alerts are mailed via the notifier
+  * low disk space pauses the session; it continues by itself once space is back
+  * files are written atomically, so a crash never leaves half-written images
+"""
+from __future__ import annotations
+
+import csv
+import io
+import logging
+import os
+import re
+import shutil
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+
+from . import config
+from .devices.manager import DeviceManager
+from .notifier import notifier
+from .util import (atomic_write_bytes, atomic_write_json, disk_free_gb, mkdirs, now_iso, own, parse_iso,
+                   read_json, safe_name)
+
+log = logging.getLogger(__name__)
+
+SOURCES = ("rgb", "thermal", "env")
+MODES = ("snapshot", "interval", "burst", "stream")
+ACTIVE = ("scheduled", "running", "waiting", "paused")
+RESUMABLE = ("scheduled", "running", "waiting")
+
+MANIFEST_COLS = [
+    "index", "burst_id", "burst_pos", "trigger", "timestamp", "unix_ts", "label",
+    "rgb_file", "rgb_ts", "rgb_skew_ms",
+    "thermal_temp_file", "thermal_raw_file", "thermal_color_file", "thermal_ts", "thermal_skew_ms",
+    "thermal_min_c", "thermal_max_c", "thermal_mean_c", "thermal_center_c", "thermal_fpa_c",
+    "env_ts", "env_temperature_c", "env_humidity_pct",
+    "missing",
+]
+
+DEFAULT_SESSION: dict[str, Any] = {
+    "name": "",
+    "label": "",
+    "notes": "",
+    "sources": {"rgb": True, "thermal": True, "env": True},
+    "mode": "interval",
+    "interval_s": 60.0,
+    "burst_count": 5,
+    "burst_gap_ms": 500,
+    "stream_fps": {"rgb": 10, "thermal": 8},
+    "stream_rgb_format": "jpg",        # jpg (one file per frame) | video (segmented .mkv)
+    "stream_thermal_color_video": True,
+    "segment_s": 300,
+    "env_log_interval_s": 0,           # 0 = every sensor reading
+    "start_at": None,                  # ISO local time or null = now
+    "stop": {"type": "manual", "duration_min": 60, "count": 100, "until": None},
+    "window": {"enabled": False, "start": "06:00", "end": "18:00"},
+    "rgb_format": "jpg",
+    "jpg_quality": 95,
+    "thermal_save": {"temp_npy": True, "raw_npy": True, "color_png": True},
+    "sync_tolerance_ms": 300,
+    "require_all": False,
+    "retries": 3,
+}
+
+
+class SessionError(ValueError):
+    pass
+
+
+def validate_config(raw: dict) -> dict:
+    cfg = _merge(DEFAULT_SESSION, raw or {})
+    if cfg["mode"] not in MODES:
+        raise SessionError(f"mode must be one of {MODES}")
+    if not any(cfg["sources"].get(s) for s in SOURCES):
+        raise SessionError("select at least one source")
+    if cfg["mode"] == "stream" and not (cfg["sources"].get("rgb") or cfg["sources"].get("thermal") or cfg["sources"].get("env")):
+        raise SessionError("stream needs a source")
+    cfg["interval_s"] = float(cfg["interval_s"])
+    if cfg["mode"] == "interval" and cfg["interval_s"] < 0.2:
+        raise SessionError("interval must be >= 0.2 s")
+    if cfg["mode"] == "burst":
+        cfg["burst_count"] = int(cfg["burst_count"])
+        cfg["burst_gap_ms"] = int(cfg["burst_gap_ms"])
+        if not 1 <= cfg["burst_count"] <= 1000:
+            raise SessionError("burst count must be 1..1000")
+        if cfg["interval_s"] < 0:
+            raise SessionError("interval must be >= 0")
+    st = cfg["stop"]
+    if st["type"] not in ("manual", "duration", "count", "until"):
+        raise SessionError("invalid stop type")
+    if st["type"] == "count" and cfg["mode"] in ("stream",):
+        raise SessionError("count stop is not available for stream mode")
+    if st["type"] == "until" and not parse_iso(st.get("until")):
+        raise SessionError("invalid stop time")
+    if cfg.get("start_at") and parse_iso(cfg["start_at"]) is None:
+        raise SessionError("invalid start time")
+    if cfg["window"].get("enabled"):
+        for k in ("start", "end"):
+            if not re.fullmatch(r"\d{1,2}:\d{2}", str(cfg["window"].get(k, ""))):
+                raise SessionError("window times must be HH:MM")
+    if cfg["rgb_format"] not in ("jpg", "png"):
+        raise SessionError("rgb_format must be jpg or png")
+    cfg["jpg_quality"] = int(min(100, max(50, int(cfg["jpg_quality"]))))
+    return cfg
+
+
+def _merge(base: dict, patch: dict) -> dict:
+    out = dict(base)
+    for k, v in patch.items():
+        if k not in base:
+            continue
+        if isinstance(base[k], dict) and isinstance(v, dict):
+            out[k] = _merge(base[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def _in_window(win: dict, now: float | None = None) -> bool:
+    if not win.get("enabled"):
+        return True
+    t = datetime.fromtimestamp(now or time.time())
+    cur = t.hour * 60 + t.minute
+    sh, sm = map(int, win["start"].split(":"))
+    eh, em = map(int, win["end"].split(":"))
+    s, e = sh * 60 + sm, eh * 60 + em
+    return s <= cur < e if s <= e else (cur >= s or cur < e)  # supports overnight windows
+
+
+class Session:
+    def __init__(self, sid: str, path: Path, cfg: dict, state: dict, devices: DeviceManager, mgr: "Recorder") -> None:
+        self.id = sid
+        self.path = path
+        self.cfg = cfg
+        self.state = state
+        self.dev = devices
+        self.mgr = mgr
+        self._lock = threading.RLock()
+        self._wake = threading.Event()
+        self._stop_req = threading.Event()
+        self._manual: list[str] = []          # queued manual triggers
+        self._thread: threading.Thread | None = None
+        self._env_thread: threading.Thread | None = None
+        self._missing_streak: dict[str, int] = {s: 0 for s in SOURCES}
+        self._next_index = self._scan_next_index()
+        self._last_save = 0.0
+
+    # ----------------------------------------------------------- persistence
+    def to_json(self) -> dict:
+        return {"id": self.id, "config": self.cfg, "state": self.state}
+
+    def save(self, force: bool = True) -> None:
+        if not force and time.time() - self._last_save < 2:
+            return
+        self._last_save = time.time()
+        with self._lock:
+            atomic_write_json(self.path / "session.json", self.to_json())
+
+    def event(self, msg: str, level: str = "info") -> None:
+        line = f"{now_iso()} [{level.upper()}] {msg}\n"
+        log.log(logging.WARNING if level != "info" else logging.INFO, "[session %s] %s", self.id, msg)
+        p = self.path / "events.log"
+        new = not p.exists()
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(line)
+        if new:
+            own(p)
+        with self._lock:
+            ev = self.state.setdefault("recent_events", [])
+            ev.insert(0, line.strip())
+            del ev[30:]
+
+    def _scan_next_index(self) -> int:
+        """Next capture index = highest index in manifest/rgb/thermal + 1 (crash safe)."""
+        hi = 0
+        mf = self.path / "manifest.csv"
+        if mf.exists():
+            try:
+                with open(mf, newline="", encoding="utf-8") as f:
+                    for row in csv.DictReader(f):
+                        try:
+                            hi = max(hi, int(row["index"]))
+                        except (KeyError, ValueError):
+                            pass
+            except OSError:
+                pass
+        for sub in ("rgb", "thermal"):
+            d = self.path / sub
+            if d.is_dir():
+                for fn in os.listdir(d):
+                    m = re.match(r"(\d+)", fn)
+                    if m:
+                        hi = max(hi, int(m.group(1)))
+        return hi + 1
+
+    def _set(self, **kw) -> None:
+        with self._lock:
+            self.state.update(kw)
+        self.save(force=True)
+
+    # ---------------------------------------------------------------- control
+    def join_threads(self, timeout: float = 5.0) -> None:
+        self._stop_req.set()
+        self._wake.set()
+        for t in (self._thread, self._env_thread):
+            if t and t.is_alive() and t is not threading.current_thread():
+                t.join(timeout)
+
+    def start_thread(self) -> None:
+        self.join_threads()
+        self._stop_req.clear()
+        self._wake.clear()
+        self._thread = threading.Thread(target=self._run_safe, name=f"session-{self.id}", daemon=True)
+        self._thread.start()
+        if self.cfg["sources"].get("env"):
+            self._env_thread = threading.Thread(target=self._env_logger, name=f"envlog-{self.id}", daemon=True)
+            self._env_thread.start()
+
+    def is_alive(self) -> bool:
+        return bool(self._thread and self._thread.is_alive())
+
+    def stop(self, reason: str = "stopped by user") -> None:
+        self._set(status="stopped", ended_at=now_iso(), end_reason=reason)
+        self._stop_req.set()
+        self._wake.set()
+
+    def pause(self) -> None:
+        if self.state["status"] in ("running", "waiting", "scheduled"):
+            self._set(status="paused", pause_reason="user")
+            self.event("paused by user")
+            self._wake.set()
+
+    def resume(self) -> None:
+        if self.state["status"] == "paused":
+            self._set(status="running", pause_reason=None)
+            self.event("resumed by user")
+            self._wake.set()
+
+    def trigger(self, kind: str = "manual") -> None:
+        if self.state["status"] not in ("running", "waiting"):
+            raise SessionError(f"session is {self.state['status']}")
+        if self.cfg["mode"] == "stream":
+            raise SessionError("manual capture is not available in stream mode")
+        with self._lock:
+            self._manual.append(kind)
+        self._wake.set()
+
+    def retake_last(self) -> None:
+        """Delete the newest capture (files + manifest row) and capture again."""
+        if self.cfg["mode"] == "stream":
+            raise SessionError("retake is not available in stream mode")
+        with self._lock:
+            rows = self._read_manifest()
+            if not rows:
+                raise SessionError("nothing to retake")
+            last = rows[-1]
+            idx = int(last["index"])
+            for col in ("rgb_file", "thermal_temp_file", "thermal_raw_file", "thermal_color_file"):
+                if last.get(col):
+                    try:
+                        (self.path / last[col]).unlink()
+                    except OSError:
+                        pass
+            self._write_manifest(rows[:-1])
+            self._next_index = idx
+            self.state["captures"] = max(0, int(self.state.get("captures", 0)) - 1)
+            self.event(f"capture #{idx} deleted for retake")
+        self.trigger("retake")
+
+    # ------------------------------------------------------------- main loop
+    def _run_safe(self) -> None:
+        try:
+            if self.cfg["mode"] == "stream":
+                self._run_stream()
+            else:
+                self._run_captures()
+        except Exception as e:  # last line of defence: mark failed + mail
+            log.exception("session %s crashed", self.id)
+            self.event(f"session crashed: {e}", "error")
+            if self.state.get("status") not in ("stopped", "completed"):
+                self._set(status="failed", ended_at=now_iso(), end_reason=f"error: {e}")
+                self.mgr.session_mail(self, "failed", f"Session crashed: {e}\nRestart it from the web UI "
+                                      "(it keeps all data captured so far).", level="error")
+        finally:
+            self.save()
+
+    def _stop_reason(self) -> str | None:
+        st = self.cfg["stop"]
+        started = parse_iso(self.state.get("started_at"))
+        if st["type"] == "duration" and started:
+            active = float(self.state.get("active_s", 0))
+            if active >= float(st["duration_min"]) * 60:
+                return f"duration {st['duration_min']} min reached"
+        if st["type"] == "count" and int(self.state.get("captures", 0)) >= int(st["count"]):
+            return f"{st['count']} captures reached"
+        if st["type"] == "until":
+            until = parse_iso(st.get("until"))
+            if until and time.time() >= until:
+                return f"end time {st['until']} reached"
+        return None
+
+    def _gate(self) -> bool:
+        """Common checks before doing work. Returns False if we must wait/stop."""
+        status = self.state["status"]
+        if self._stop_req.is_set() or status in ("stopped", "completed", "failed"):
+            return False
+        if status == "scheduled":
+            start = parse_iso(self.cfg.get("start_at")) or 0
+            if time.time() < start:
+                return False
+            self._set(status="running", started_at=self.state.get("started_at") or now_iso())
+            self.event("scheduled start reached")
+            self.mgr.session_mail(self, "started", "Scheduled session started.")
+        if status == "paused":
+            # auto-resume after a low-disk pause once space is back
+            if self.state.get("pause_reason") == "low_disk" and self._disk_ok():
+                self._set(status="running", pause_reason=None)
+                self.event("disk space available again - resuming")
+                self.mgr.session_mail(self, "resumed", "Disk space is available again, session resumed.")
+            return False
+        reason = self._stop_reason()
+        if reason:
+            self._set(status="completed", ended_at=now_iso(), end_reason=reason)
+            self.event(f"completed: {reason}")
+            self.mgr.session_mail(self, "completed", f"Session completed: {reason}.")
+            self._stop_req.set()
+            return False
+        if not self._disk_ok():
+            free = disk_free_gb(config.DATASET_DIR)
+            self._set(status="paused", pause_reason="low_disk")
+            self.event(f"paused: low disk space ({free:.1f} GB free)", "warning")
+            self.mgr.session_mail(self, "paused", f"Paused because only {free:.1f} GB is free. "
+                                  "It resumes automatically when space is freed.", level="warning")
+            return False
+        in_win = _in_window(self.cfg["window"])
+        if not in_win and status != "waiting":
+            self._set(status="waiting", waiting_reason="outside active window")
+            self.event("outside active time window - waiting")
+        elif in_win and status == "waiting":
+            self._set(status="running", waiting_reason=None)
+            self.event("active time window started")
+        return in_win
+
+    def _disk_ok(self) -> bool:
+        free = disk_free_gb(config.DATASET_DIR)
+        return free < 0 or free >= float(config.settings.get("storage").get("min_free_gb", 5))
+
+    def _tick_active(self, last: list[float]) -> None:
+        """Accumulate time spent actually recording (for duration stop)."""
+        now = time.monotonic()
+        if self.state["status"] == "running" and last[0]:
+            with self._lock:
+                self.state["active_s"] = float(self.state.get("active_s", 0)) + (now - last[0])
+        last[0] = now
+
+    def _run_captures(self) -> None:
+        mode = self.cfg["mode"]
+        interval = float(self.cfg["interval_s"])
+        last_cap = parse_iso(self.state.get("last_capture_at"))
+        next_due = (last_cap + interval) if (last_cap and mode != "snapshot") else time.time()
+        active_clock = [0.0]
+        burst_id = int(self.state.get("bursts", 0))
+        while not self._stop_req.is_set():
+            self._tick_active(active_clock)
+            ok = self._gate()
+            self.save(force=False)
+            if self._stop_req.is_set():
+                break
+            # manual triggers are honoured even outside the active time window
+            can_manual = ok or self.state["status"] == "waiting"
+            with self._lock:
+                manual = self._manual.pop(0) if self._manual and can_manual else None
+            if manual:
+                self._capture_set(trigger=manual)
+                continue
+            if not ok or mode == "snapshot":
+                self._wake.wait(0.5)
+                self._wake.clear()
+                continue
+            now = time.time()
+            if now < next_due:
+                with self._lock:
+                    self.state["next_capture_at"] = now_iso(next_due)
+                self._wake.wait(min(0.5, next_due - now))
+                self._wake.clear()
+                continue
+            if mode == "interval":
+                self._capture_set(trigger="interval")
+            else:  # burst
+                burst_id += 1
+                gap = self.cfg["burst_gap_ms"] / 1000.0
+                t0 = time.time()
+                for k in range(self.cfg["burst_count"]):
+                    if self._stop_req.is_set() or self.state["status"] != "running":
+                        break
+                    target = t0 + k * gap
+                    if target > time.time():
+                        time.sleep(target - time.time())
+                    self._capture_set(trigger="burst", burst=(burst_id, k + 1))
+                with self._lock:
+                    self.state["bursts"] = burst_id
+                if interval <= 0:
+                    self._set(status="completed", ended_at=now_iso(), end_reason="single burst done")
+                    self.event("completed: single burst done")
+                    self.mgr.session_mail(self, "completed", "Single burst captured.")
+                    break
+            # schedule from the planned time (no drift); skip missed slots after an outage
+            next_due += interval
+            if next_due < time.time() - interval:
+                missed = int((time.time() - next_due) // interval)
+                if missed > 0:
+                    self.event(f"{missed} scheduled capture(s) were missed (service/device was busy or down)", "warning")
+                next_due = time.time() + interval
+            with self._lock:
+                self.state["next_capture_at"] = now_iso(next_due)
+
+    # ---------------------------------------------------------------- capture
+    def _grab(self, src: str, t_req: float) -> Any:
+        w = self.dev[src]
+        tol = self.cfg["sync_tolerance_ms"] / 1000.0
+        if src == "env":
+            interval = float(config.settings.get("env").get("poll_interval_s", 2))
+            return w.latest(max_age=max(10.0, 3 * interval))
+        s = w.wait_after(t_req, timeout=max(1.0, tol + 0.5))
+        if s is None:
+            s = w.latest(max_age=tol)  # accept a slightly older frame within tolerance
+        return s
+
+    def _capture_set(self, trigger: str, burst: tuple[int, int] | None = None) -> None:
+        srcs = [s for s in SOURCES if self.cfg["sources"].get(s)]
+        retries = max(0, int(self.cfg.get("retries", 3)))
+        got: dict[str, Any] = {}
+        t_req = time.time()
+        for attempt in range(retries + 1):
+            for src in srcs:
+                if src not in got:
+                    s = self._grab(src, t_req)
+                    if s is not None:
+                        got[src] = s
+            if len(got) == len(srcs) or trigger == "burst":
+                break
+            time.sleep(0.5)
+            t_req = time.time()
+        missing = [s for s in srcs if s not in got]
+        for src in srcs:
+            self._track_missing(src, src in missing)
+        if missing and self.cfg.get("require_all"):
+            with self._lock:
+                self.state["failed_captures"] = int(self.state.get("failed_captures", 0)) + 1
+            self.event(f"capture skipped: missing {', '.join(missing)} (require_all)", "warning")
+            return
+        if not got:
+            with self._lock:
+                self.state["failed_captures"] = int(self.state.get("failed_captures", 0)) + 1
+            self.event("capture failed: no source delivered data", "warning")
+            return
+        with self._lock:
+            idx = self._next_index
+            self._next_index += 1
+        row = self._write_capture(idx, got, t_req, trigger, burst, missing)
+        with self._lock:
+            self.state["captures"] = int(self.state.get("captures", 0)) + 1
+            self.state["last_capture_at"] = row["timestamp"]
+            self.state["last_index"] = idx
+            if missing:
+                self.state["partial_captures"] = int(self.state.get("partial_captures", 0)) + 1
+        self.save(force=False)
+
+    def _write_capture(self, idx: int, got: dict, t_req: float, trigger: str,
+                       burst: tuple[int, int] | None, missing: list[str]) -> dict:
+        name = f"{idx:06d}"
+        row: dict[str, Any] = {c: "" for c in MANIFEST_COLS}
+        row.update(index=idx, trigger=trigger, timestamp=now_iso(t_req), unix_ts=f"{t_req:.3f}",
+                   label=self.cfg.get("label", ""), missing=";".join(missing))
+        if burst:
+            row["burst_id"], row["burst_pos"] = burst
+        if "rgb" in got:
+            s = got["rgb"]
+            ext = self.cfg["rgb_format"]
+            params = [cv2.IMWRITE_JPEG_QUALITY, self.cfg["jpg_quality"]] if ext == "jpg" else [cv2.IMWRITE_PNG_COMPRESSION, 3]
+            ok, buf = cv2.imencode("." + ext, s.data["image"], params)
+            if ok:
+                rel = f"rgb/{name}.{ext}"
+                atomic_write_bytes(self.path / rel, buf.tobytes(), fsync=False)
+                row.update(rgb_file=rel, rgb_ts=now_iso(s.ts), rgb_skew_ms=round((s.ts - t_req) * 1000))
+        if "thermal" in got:
+            s = got["thermal"]
+            ts_cfg = self.cfg["thermal_save"]
+            if ts_cfg.get("temp_npy", True):
+                rel = f"thermal/{name}_temp.npy"
+                atomic_write_bytes(self.path / rel, _npy_bytes(s.data["temp"].astype(np.float32)), fsync=False)
+                row["thermal_temp_file"] = rel
+            if ts_cfg.get("raw_npy", True):
+                rel = f"thermal/{name}_raw.npy"
+                atomic_write_bytes(self.path / rel, _npy_bytes(s.data["y16"].astype(np.uint16)), fsync=False)
+                row["thermal_raw_file"] = rel
+            if ts_cfg.get("color_png", True):
+                ok, buf = cv2.imencode(".png", s.data["color"])
+                if ok:
+                    rel = f"thermal/{name}_color.png"
+                    atomic_write_bytes(self.path / rel, buf.tobytes(), fsync=False)
+                    row["thermal_color_file"] = rel
+            m = s.data["meta"]
+            row.update(thermal_ts=now_iso(s.ts), thermal_skew_ms=round((s.ts - t_req) * 1000),
+                       thermal_min_c=m["min_c"], thermal_max_c=m["max_c"], thermal_mean_c=m["mean_c"],
+                       thermal_center_c=m["center_c"], thermal_fpa_c=m["fpa_c"])
+        if "env" in got:
+            s = got["env"]
+            row.update(env_ts=now_iso(s.ts), env_temperature_c=_fmt(s.data.get("temperature_c")),
+                       env_humidity_pct=_fmt(s.data.get("humidity_pct")))
+        self._append_csv(self.path / "manifest.csv", MANIFEST_COLS, row)
+        return row
+
+    def _track_missing(self, src: str, missing: bool) -> None:
+        if missing:
+            self._missing_streak[src] += 1
+            if self._missing_streak[src] == 3:
+                w = self.dev[src]
+                self.event(f"{src} missing in 3 consecutive captures (state={w.state}, error={w.last_error})", "warning")
+                self.mgr.session_mail(self, f"missing-{src}",
+                                      f"Source '{src}' delivered no data for 3 consecutive captures.\n"
+                                      f"Device state: {w.state}\nLast error: {w.last_error or '-'}\n"
+                                      "Capturing continues; the device is being reconnected automatically.",
+                                      level="warning")
+        else:
+            if self._missing_streak[src] >= 3:
+                self.event(f"{src} delivering data again")
+                notifier.clear_key(f"session-{self.id}-missing-{src}")
+            self._missing_streak[src] = 0
+
+    # ---------------------------------------------------------------- stream
+    def _run_stream(self) -> None:
+        active_clock = [0.0]
+        recorders: dict[str, _StreamWriter] = {}
+        try:
+            while not self._stop_req.is_set():
+                self._tick_active(active_clock)
+                ok = self._gate() and self.state["status"] == "running"
+                self.save(force=False)
+                if ok and not recorders:
+                    for src in ("rgb", "thermal"):
+                        if self.cfg["sources"].get(src):
+                            recorders[src] = _StreamWriter(self, src)
+                            recorders[src].start()
+                    self.event("stream recording started")
+                elif not ok and recorders:
+                    for r in recorders.values():
+                        r.stop()
+                    recorders.clear()
+                    self.event("stream recording halted")
+                if recorders:
+                    with self._lock:
+                        self.state["stream_frames"] = {k: r.frames for k, r in recorders.items()}
+                        self.state["captures"] = sum(r.frames for r in recorders.values())
+                self._wake.wait(0.5)
+                self._wake.clear()
+        finally:
+            for r in recorders.values():
+                r.stop()
+
+    # ------------------------------------------------------------ env logger
+    def _env_logger(self) -> None:
+        """Continuous temperature/humidity log for the whole session (all modes)."""
+        w = self.dev["env"]
+        seq = 0
+        last_write = 0.0
+        cols = ["timestamp", "unix_ts", "temperature_c", "humidity_pct"]
+        while not self._stop_req.is_set():
+            s = w.wait_new(seq, timeout=1.0)
+            if s is None:
+                continue
+            seq = s.seq
+            if self.state.get("status") != "running":
+                continue
+            every = float(self.cfg.get("env_log_interval_s") or 0)
+            if every and s.ts - last_write < every:
+                continue
+            last_write = s.ts
+            self._append_csv(self.path / "env.csv", cols, {
+                "timestamp": now_iso(s.ts), "unix_ts": f"{s.ts:.3f}",
+                "temperature_c": _fmt(s.data.get("temperature_c")), "humidity_pct": _fmt(s.data.get("humidity_pct"))})
+
+    # ------------------------------------------------------------------ csv
+    def _append_csv(self, path: Path, cols: list[str], row: dict) -> None:
+        with self._lock:
+            new = not path.exists() or path.stat().st_size == 0
+            with open(path, "a", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
+                if new:
+                    w.writeheader()
+                w.writerow(row)
+                f.flush()
+                os.fsync(f.fileno())
+            if new:
+                own(path)
+
+    def _read_manifest(self) -> list[dict]:
+        p = self.path / "manifest.csv"
+        if not p.exists():
+            return []
+        with open(p, newline="", encoding="utf-8") as f:
+            return list(csv.DictReader(f))
+
+    def _write_manifest(self, rows: list[dict]) -> None:
+        buf = io.StringIO()
+        w = csv.DictWriter(buf, fieldnames=MANIFEST_COLS, extrasaction="ignore", lineterminator="\r\n")
+        w.writeheader()
+        w.writerows(rows)
+        atomic_write_bytes(self.path / "manifest.csv", buf.getvalue().encode("utf-8"))
+
+    # ---------------------------------------------------------------- views
+    def summary(self) -> dict:
+        with self._lock:
+            st = dict(self.state)
+        st.pop("recent_events", None)
+        return {"id": self.id, "name": self.cfg.get("name"), "label": self.cfg.get("label"),
+                "mode": self.cfg["mode"], "sources": self.cfg["sources"], "state": st}
+
+    def detail(self) -> dict:
+        with self._lock:
+            return {"id": self.id, "config": self.cfg, "state": dict(self.state)}
+
+
+class _StreamWriter:
+    """Continuous recorder for one source (rgb or thermal) in stream mode."""
+
+    def __init__(self, sess: Session, src: str) -> None:
+        self.s = sess
+        self.src = src
+        self.cfg = sess.cfg
+        self.dir = mkdirs(sess.path / "stream" / src)
+        self.fps = float(self.cfg["stream_fps"].get(src, 10) or 10)
+        self.frames = int(sess.state.get("stream_frames", {}).get(src, 0))
+        self._stop = threading.Event()
+        self._t = threading.Thread(target=self._run_safe, name=f"stream-{src}-{sess.id}", daemon=True)
+        self._video: cv2.VideoWriter | None = None
+        self._seg_start = 0.0
+        self._seg_no = self._next_segment_no()
+        self._seg_frame = 0
+        self._chunk: list[tuple[float, np.ndarray, np.ndarray]] = []
+        self._chunk_start = 0.0
+
+    def start(self) -> None:
+        self._t.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._t.join(10)
+
+    def _next_segment_no(self) -> int:
+        hi = 0
+        for fn in os.listdir(self.dir):
+            m = re.match(r"(?:seg|chunk)_(\d+)", fn)
+            if m:
+                hi = max(hi, int(m.group(1)))
+        return hi + 1
+
+    def _run_safe(self) -> None:
+        try:
+            self._run()
+        except Exception as e:  # report and let the session loop restart us
+            log.exception("stream writer %s failed", self.src)
+            self.s.event(f"stream writer {self.src} error: {e}", "error")
+        finally:
+            self._close_segment()
+            self._flush_chunk()
+
+    def _run(self) -> None:
+        w = self.s.dev[self.src]
+        seq = 0
+        period = 1.0 / self.fps
+        next_t = 0.0
+        miss_since = None
+        while not self._stop.is_set():
+            smp = w.wait_new(seq, timeout=1.0)
+            if smp is None:
+                miss_since = miss_since or time.time()
+                if time.time() - miss_since > 5:
+                    self._close_segment()   # don't leave a long gap inside one video segment
+                    self._flush_chunk()
+                continue
+            if miss_since and time.time() - miss_since > 5:
+                self.s.event(f"stream {self.src}: data resumed after {time.time() - miss_since:.0f}s gap")
+            miss_since = None
+            seq = smp.seq
+            if smp.ts < next_t:
+                continue
+            next_t = max(next_t + period, smp.ts - period / 2) if next_t else smp.ts + period
+            if self.src == "rgb":
+                self._write_rgb(smp)
+            else:
+                self._write_thermal(smp)
+            self.frames += 1
+
+    # --- rgb: jpg per frame or segmented video
+    def _write_rgb(self, smp) -> None:
+        img = smp.data["image"]
+        if self.cfg["stream_rgb_format"] == "video":
+            self._video_frame(img, smp.ts, "rgb")
+        else:
+            now = time.time()
+            if not self._seg_start:
+                self._seg_start = now
+            elif now - self._seg_start >= float(self.cfg["segment_s"]):
+                self._seg_no += 1
+                self._seg_start = now
+            sub = mkdirs(self.dir / f"seg_{self._seg_no:04d}")
+            fn = f"{self.frames + 1:07d}.jpg"
+            ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, self.cfg["jpg_quality"]])
+            if ok:
+                atomic_write_bytes(sub / fn, buf.tobytes(), fsync=False)
+                self._index_row(smp.ts, f"stream/rgb/seg_{self._seg_no:04d}/{fn}", "")
+
+    def _video_frame(self, img: np.ndarray, ts: float, kind: str) -> None:
+        if self._video is not None and time.time() - self._seg_start >= float(self.cfg["segment_s"]):
+            self._close_segment()
+        if self._video is None:
+            h, w = img.shape[:2]
+            name = f"seg_{self._seg_no:04d}_{kind}.mkv"
+            self._video_path = self.dir / name
+            vw = cv2.VideoWriter(str(self._video_path), cv2.VideoWriter_fourcc(*"MJPG"), self.fps, (w, h))
+            if not vw.isOpened():
+                raise RuntimeError(f"cannot open video writer {name}")
+            self._video, self._seg_start, self._seg_frame = vw, time.time(), 0
+            self._video_rel = f"stream/{self.src}/{name}"
+        self._video.write(img)
+        self._index_row(ts, self._video_rel, str(self._seg_frame))
+        self._seg_frame += 1
+
+    def _close_segment(self) -> None:
+        if self._video is not None:
+            self._video.release()
+            own(self._video_path)
+            self._video = None
+            self._seg_no += 1
+
+    # --- thermal: compressed npz chunks (temperature + raw) + optional color video
+    def _write_thermal(self, smp) -> None:
+        if not self._chunk:
+            self._chunk_start = time.time()
+        self._chunk.append((smp.ts, smp.data["temp"], smp.data["y16"]))
+        if self.cfg.get("stream_thermal_color_video", True):
+            color = cv2.resize(smp.data["color"], None, fx=4, fy=4, interpolation=cv2.INTER_NEAREST)
+            self._video_frame(color, smp.ts, "thermal_color")
+        if time.time() - self._chunk_start >= 10 or len(self._chunk) >= 300:
+            self._flush_chunk()
+
+    def _flush_chunk(self) -> None:
+        if not self._chunk:
+            return
+        chunk, self._chunk = self._chunk, []
+        no = self._next_chunk_no()
+        name = f"chunk_{no:06d}.npz"
+        buf = io.BytesIO()
+        np.savez_compressed(buf, ts=np.array([c[0] for c in chunk], np.float64),
+                            temp=np.stack([c[1] for c in chunk]).astype(np.float32),
+                            raw=np.stack([c[2] for c in chunk]).astype(np.uint16))
+        atomic_write_bytes(self.dir / name, buf.getvalue())
+        for i, c in enumerate(chunk):
+            self._index_row(c[0], f"stream/thermal/{name}", str(i), chunk_file=True)
+
+    def _next_chunk_no(self) -> int:
+        n = getattr(self, "_chunk_no", None)
+        if n is None:
+            n = 0
+            for fn in os.listdir(self.dir):
+                m = re.match(r"chunk_(\d+)\.npz$", fn)
+                if m:
+                    n = max(n, int(m.group(1)))
+        self._chunk_no = n + 1
+        return self._chunk_no
+
+    def _index_row(self, ts: float, file: str, pos: str, chunk_file: bool = False) -> None:
+        cols = ["timestamp", "unix_ts", "file", "frame_in_file"]
+        name = "thermal_frames.csv" if (self.src == "thermal" and chunk_file) else \
+            ("thermal_color_video.csv" if self.src == "thermal" else "rgb_frames.csv")
+        self.s._append_csv(self.s.path / "stream" / name, cols,
+                           {"timestamp": now_iso(ts), "unix_ts": f"{ts:.3f}", "file": file, "frame_in_file": pos})
+
+
+def _npy_bytes(arr: np.ndarray) -> bytes:
+    b = io.BytesIO()
+    np.save(b, arr)
+    return b.getvalue()
+
+
+def _fmt(v) -> str:
+    return "" if v is None else f"{v:.1f}"
+
+
+class Recorder:
+    """Creates, lists, resumes and deletes sessions."""
+
+    def __init__(self, devices: DeviceManager) -> None:
+        self.dev = devices
+        self.sessions: dict[str, Session] = {}
+        self._lock = threading.Lock()
+        mkdirs(config.DATASET_DIR)
+
+    def load_existing(self) -> None:
+        """Called at start-up: index old sessions and resume interrupted ones."""
+        for p in sorted(config.DATASET_DIR.iterdir()):
+            sj = p / "session.json"
+            if not sj.is_file():
+                continue
+            data = read_json(sj)
+            if not data or "config" not in data:
+                log.warning("skipping unreadable session %s", p)
+                continue
+            try:
+                cfg = validate_config(data["config"])
+            except SessionError as e:
+                log.warning("session %s has invalid config: %s", p.name, e)
+                continue
+            s = Session(p.name, p, cfg, data.get("state", {}), self.dev, self)
+            self.sessions[s.id] = s
+            if s.state.get("status") in RESUMABLE:
+                last = s.state.get("last_capture_at") or s.state.get("started_at")
+                s.event(f"service restarted - resuming session (last activity {last})", "warning")
+                with s._lock:
+                    s.state["resumed"] = int(s.state.get("resumed", 0)) + 1
+                s.save()
+                s.start_thread()
+                self.session_mail(s, "resumed", "The service restarted (crash, reboot or update) and this "
+                                  f"session was resumed automatically.\nLast activity before restart: {last}",
+                                  level="warning")
+            elif s.state.get("status") == "paused":
+                s.start_thread()  # keeps the paused session controllable
+
+    def create(self, raw: dict) -> Session:
+        cfg = validate_config(raw)
+        name = safe_name(cfg.get("name") or cfg.get("label") or cfg["mode"])
+        sid = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{name}"
+        path = config.DATASET_DIR / sid
+        n = 1
+        while path.exists():
+            n += 1
+            path = config.DATASET_DIR / f"{sid}_{n}"
+        mkdirs(path)
+        start_at = parse_iso(cfg.get("start_at"))
+        scheduled = bool(start_at and start_at > time.time() + 1)
+        state = {
+            "status": "scheduled" if scheduled else "running",
+            "created_at": now_iso(),
+            "started_at": None if scheduled else now_iso(),
+            "captures": 0, "failed_captures": 0, "partial_captures": 0,
+            "devices_at_start": {k: {"state": v["state"], "info": v["info"]} for k, v in self.dev.status().items()},
+        }
+        s = Session(path.name, path, cfg, state, self.dev, self)
+        s.save()
+        s.event(f"session created: mode={cfg['mode']} sources={[k for k, v in cfg['sources'].items() if v]}"
+                + (f" scheduled for {cfg['start_at']}" if scheduled else ""))
+        with self._lock:
+            self.sessions[s.id] = s
+        s.start_thread()
+        if not scheduled:
+            self.session_mail(s, "started", "Session started.")
+        return s
+
+    def get(self, sid: str) -> Session:
+        s = self.sessions.get(sid)
+        if not s:
+            raise KeyError(sid)
+        return s
+
+    def restart(self, sid: str) -> Session:
+        """Continue a stopped / failed / completed session in the same folder."""
+        s = self.get(sid)
+        if s.is_alive() and s.state["status"] in ACTIVE:
+            raise SessionError("session is already active")
+        s.join_threads()
+        with s._lock:
+            s.state.update(status="running", end_reason=None, ended_at=None)
+        s.event("session restarted by user")
+        s.save()
+        s.start_thread()
+        return s
+
+    def delete(self, sid: str) -> None:
+        s = self.get(sid)
+        if s.state.get("status") in ACTIVE:
+            raise SessionError("stop the session before deleting it")
+        s.join_threads()
+        target = s.path.resolve()
+        if target.parent != config.DATASET_DIR.resolve():
+            raise SessionError("refusing to delete outside the dataset folder")
+        shutil.rmtree(target)
+        self.sessions.pop(sid, None)
+
+    def list(self) -> list[dict]:
+        return [s.summary() for s in sorted(self.sessions.values(), key=lambda x: x.id, reverse=True)]
+
+    def active(self) -> list[Session]:
+        return [s for s in self.sessions.values() if s.state.get("status") in ACTIVE]
+
+    def session_mail(self, s: Session, kind: str, text: str, level: str = "info") -> None:
+        if not config.settings.get("notify").get("on_session_events", True) and level == "info":
+            return
+        st = s.state
+        body = (f"{text}\n\nSession: {s.id}\nName: {s.cfg.get('name')}  Label: {s.cfg.get('label')}\n"
+                f"Mode: {s.cfg['mode']}  Status: {st.get('status')}\n"
+                f"Captures: {st.get('captures', 0)} (partial {st.get('partial_captures', 0)}, "
+                f"failed {st.get('failed_captures', 0)})\nFolder: {s.path}\n")
+        notifier.notify(f"Session {s.cfg.get('name') or s.id}: {kind}", body,
+                        key=f"session-{s.id}-{kind}", level=level, force=kind in ("started", "completed", "resumed"))
+
+    def shutdown(self) -> None:
+        for s in list(self.sessions.values()):
+            s._stop_req.set()   # status stays 'running' on purpose -> resumed after restart
+            s._wake.set()
+        for s in list(self.sessions.values()):
+            if s._thread:
+                s._thread.join(5)
+            s.save()

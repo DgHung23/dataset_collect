@@ -1,0 +1,7 @@
+fastapi>=0.115,<1
+uvicorn>=0.30,<1
+numpy>=1.26,<3
+scipy>=1.11,<2
+opencv-python-headless>=4.9,<5
+pyusb>=1.2,<2
+pyserial>=3.5,<4
