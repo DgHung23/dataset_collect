@@ -171,6 +171,7 @@ class Session:
         self._missing_streak: dict[str, int] = {s: 0 for s in SOURCES}
         self._next_index = self._scan_next_index()
         self._last_save = 0.0
+        self._recorders: dict[str, "_StreamWriter"] = {}
 
     # ----------------------------------------------------------- persistence
     def to_json(self) -> dict:
@@ -347,6 +348,7 @@ class Session:
             return False
         reason = self._stop_reason()
         if reason:
+            self._halt_streams()   # flush stream files before the session reads as completed
             self._set(status="completed", ended_at=now_iso(), end_reason=reason)
             self.event(f"completed: {reason}")
             self.mgr.session_mail(self, "completed", f"Session completed: {reason}.")
@@ -558,32 +560,40 @@ class Session:
     # ---------------------------------------------------------------- stream
     def _run_stream(self) -> None:
         active_clock = [0.0]
-        recorders: dict[str, _StreamWriter] = {}
+        self._recorders.clear()
         try:
             while not self._stop_req.is_set():
                 self._tick_active(active_clock)
                 ok = self._gate() and self.state["status"] == "running"
                 self.save(force=False)
-                if ok and not recorders:
+                if ok and not self._recorders:
                     for src in ("rgb", "thermal"):
                         if self.cfg["sources"].get(src):
-                            recorders[src] = _StreamWriter(self, src)
-                            recorders[src].start()
+                            self._recorders[src] = _StreamWriter(self, src)
+                            self._recorders[src].start()
                     self.event("stream recording started")
-                elif not ok and recorders:
-                    for r in recorders.values():
+                elif not ok and self._recorders:
+                    for r in self._recorders.values():
                         r.stop()
-                    recorders.clear()
+                    self._recorders.clear()
                     self.event("stream recording halted")
-                if recorders:
+                if self._recorders:
                     with self._lock:
-                        self.state["stream_frames"] = {k: r.frames for k, r in recorders.items()}
-                        self.state["captures"] = sum(r.frames for r in recorders.values())
+                        self.state["stream_frames"] = {k: r.frames for k, r in self._recorders.items()}
+                        self.state["captures"] = sum(r.frames for r in self._recorders.values())
                 self._wake.wait(0.5)
                 self._wake.clear()
         finally:
-            for r in recorders.values():
-                r.stop()
+            self._halt_streams()
+
+    def _halt_streams(self) -> None:
+        for r in self._recorders.values():
+            r.stop()
+        with self._lock:
+            if self._recorders:
+                self.state["stream_frames"] = {k: r.frames for k, r in self._recorders.items()}
+                self.state["captures"] = sum(r.frames for r in self._recorders.values())
+        self._recorders.clear()
 
     # ------------------------------------------------------------ env logger
     def _env_logger(self) -> None:
