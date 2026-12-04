@@ -57,7 +57,7 @@ class EnvWorker(DeviceWorker):
     def __init__(self) -> None:
         super().__init__()
         self.ser = None
-        self.history: collections.deque = collections.deque(maxlen=3600)
+        self.history: collections.deque = collections.deque(maxlen=50000)  # ~24 h at 2 s
         self._next = 0.0
 
     def stale_check(self) -> bool:

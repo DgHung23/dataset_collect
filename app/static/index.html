@@ -8,218 +8,171 @@
 </head>
 <body>
 <header class="topbar">
-  <div class="brand"><span class="logo"></span><div><b>Fruit Dataset Collector</b><small id="host-info">RGB · Thermal · TH10S</small></div></div>
-  <nav id="tabs">
-    <button data-tab="live" class="active">Trực tiếp</button>
-    <button data-tab="new">Tạo phiên ghi</button>
-    <button data-tab="data">Dataset</button>
-    <button data-tab="settings">Cài đặt</button>
-    <button data-tab="logs">Nhật ký</button>
-  </nav>
+  <div class="brand"><span class="logo"></span><div><b>Fruit Dataset Collector</b><small id="clock">--</small></div></div>
   <div class="chips" id="chips"></div>
+  <div class="top-actions">
+    <button class="primary" onclick="openDrawer('new')">＋ Phiên ghi mới</button>
+    <button class="ghost" onclick="document.getElementById('dataset').scrollIntoView({behavior:'smooth'})">Dataset</button>
+    <button class="ghost icon" title="Cài đặt hệ thống (email, lưu trữ, watchdog)" onclick="openDrawer('system')">⚙</button>
+    <button class="ghost icon" title="Nhật ký hệ thống" onclick="openDrawer('logs')">☰</button>
+  </div>
 </header>
 
 <main>
-<!-- ============================== LIVE ============================== -->
-<section id="tab-live" class="tab active">
-  <div class="live-grid">
-    <div class="panel view">
-      <div class="panel-head"><h3>Camera RGB</h3><span class="state" id="st-rgb"></span>
-        <div class="spacer"></div><span class="meta" id="meta-rgb"></span>
-        <button class="ghost sm" onclick="restartDev('rgb')">Kết nối lại</button></div>
-      <div class="frame"><img id="img-rgb" alt=""><div class="nosignal" id="ns-rgb">Không có tín hiệu</div></div>
-    </div>
-    <div class="panel view">
-      <div class="panel-head"><h3>Camera nhiệt</h3><span class="state" id="st-thermal"></span>
-        <div class="spacer"></div><span class="meta" id="meta-thermal"></span>
-        <button class="ghost sm" onclick="thermal('shutter')" title="Chụp khung tối (shutter) để hiệu chỉnh">Shutter</button>
+  <!-- ======================= DEVICES + SESSIONS ======================= -->
+  <section class="console">
+    <article class="card dev-card" id="card-rgb">
+      <div class="card-head">
+        <span class="dot" id="dot-rgb"></span><h3>Camera RGB</h3><span class="sub" id="sub-rgb"></span>
+        <div class="spacer"></div>
+        <a class="btn ghost sm" href="/api/snapshot/rgb.jpg" download title="Tải ảnh hiện tại">⤓</a>
+        <button class="ghost sm" onclick="restartDev('rgb')" title="Kết nối lại">↻</button>
+        <button class="ghost sm cfg-btn" data-cfg="rgb" title="Cấu hình camera RGB">⚙</button>
+      </div>
+      <div class="view"><img id="img-rgb" alt=""><div class="nosignal" id="ns-rgb">Đang kết nối...</div>
+        <div class="badge-tl" id="ts-rgb"></div></div>
+      <div class="cfg" id="cfg-rgb" hidden></div>
+    </article>
+
+    <article class="card dev-card" id="card-thermal">
+      <div class="card-head">
+        <span class="dot" id="dot-thermal"></span><h3>Camera nhiệt</h3><span class="sub" id="sub-thermal"></span>
+        <div class="spacer"></div>
+        <button class="ghost sm" onclick="thermal('shutter')" title="Chụp khung tối để hiệu chỉnh offset">Shutter</button>
         <button class="ghost sm" onclick="thermal('nuc')" title="Hiệu chỉnh NUC phần cứng">NUC</button>
-        <button class="ghost sm" onclick="restartDev('thermal')">Kết nối lại</button></div>
-      <div class="frame thermal"><img id="img-thermal" alt=""><div class="nosignal" id="ns-thermal">Không có tín hiệu</div></div>
+        <a class="btn ghost sm" href="/api/snapshot/thermal.jpg" download title="Tải ảnh hiện tại">⤓</a>
+        <button class="ghost sm" onclick="restartDev('thermal')" title="Kết nối lại">↻</button>
+        <button class="ghost sm cfg-btn" data-cfg="thermal" title="Cấu hình camera nhiệt, giảm nhiễu">⚙</button>
+      </div>
+      <div class="view thermal"><img id="img-thermal" alt=""><div class="nosignal" id="ns-thermal">Đang kết nối...</div>
+        <div class="badge-tl" id="ts-thermal"></div>
+        <div class="colorbar" id="colorbar"><span id="cb-max"></span><i></i><span id="cb-min"></span></div></div>
       <div class="tstats" id="tstats"></div>
-    </div>
+      <div class="cfg" id="cfg-thermal" hidden></div>
+    </article>
+
     <div class="side">
-      <div class="panel">
-        <div class="panel-head"><h3>Môi trường (TH10S)</h3><span class="state" id="st-env"></span><div class="spacer"></div>
-          <button class="ghost sm" onclick="restartDev('env')">Kết nối lại</button></div>
+      <article class="card" id="card-env">
+        <div class="card-head">
+          <span class="dot" id="dot-env"></span><h3>Môi trường · TH10S</h3><span class="sub" id="sub-env"></span>
+          <div class="spacer"></div>
+          <button class="ghost sm" onclick="restartDev('env')" title="Kết nối lại">↻</button>
+          <button class="ghost sm cfg-btn" data-cfg="env" title="Cấu hình cảm biến">⚙</button>
+        </div>
         <div class="envnums">
           <div><span class="big" id="env-t">--</span><span class="unit">°C</span><small>Nhiệt độ</small></div>
           <div><span class="big" id="env-h">--</span><span class="unit">%RH</span><small>Độ ẩm</small></div>
         </div>
-        <canvas id="env-chart" height="90"></canvas>
-        <small class="muted" id="env-age"></small>
-      </div>
-      <div class="panel">
-        <div class="panel-head"><h3>Phiên đang hoạt động</h3><div class="spacer"></div>
-          <button class="primary sm" onclick="showTab('new')">+ Phiên mới</button></div>
-        <div id="active-sessions" class="sessions"><p class="muted">Chưa có phiên nào đang chạy.</p></div>
-        <small class="muted">Phím tắt: <kbd>Space</kbd> = chụp ngay cho phiên đang chọn.</small>
-      </div>
-      <div class="panel">
-        <div class="panel-head"><h3>Thiết bị</h3></div>
-        <div id="device-list" class="devlist"></div>
-      </div>
-    </div>
-  </div>
-</section>
+        <div class="seg" id="env-range"><button data-m="60" class="on">1 giờ</button><button data-m="360">6 giờ</button><button data-m="1440">24 giờ</button></div>
+        <canvas id="env-chart"></canvas>
+        <div class="cfg" id="cfg-env" hidden></div>
+      </article>
 
-<!-- ============================== NEW SESSION ============================== -->
-<section id="tab-new" class="tab">
-  <form id="new-form" class="panel form" onsubmit="return createSession(event)">
-    <h2>Tạo phiên thu thập dữ liệu</h2>
-    <div class="row3">
-      <label>Tên phiên<input name="name" placeholder="vd: chuoi_lo1_ngay1" required></label>
+      <article class="card" id="card-sessions">
+        <div class="card-head"><h3>Phiên đang hoạt động</h3><div class="spacer"></div>
+          <button class="primary sm" onclick="openDrawer('new')">＋ Mới</button></div>
+        <div id="active-sessions" class="sessions"></div>
+        <small class="muted">Phím <kbd>Space</kbd>: chụp ngay cho phiên đang chọn.</small>
+      </article>
+    </div>
+  </section>
+
+  <!-- ======================= DATASET ======================= -->
+  <section class="card dataset" id="dataset">
+    <div class="card-head"><h3>Dataset</h3><span class="sub">Dữ liệu đã thu thập · thời gian theo giờ máy chủ <b id="tzlabel"></b></span>
+      <div class="spacer"></div><input id="s-filter" placeholder="Lọc theo tên / nhãn..." oninput="renderSessionList()"></div>
+    <div class="ds-grid">
+      <div class="slist" id="session-list"></div>
+      <div id="session-detail" class="detail"><p class="muted pad">Chọn một phiên để xem dòng thời gian và dữ liệu.</p></div>
+    </div>
+  </section>
+</main>
+
+<!-- ======================= DRAWERS ======================= -->
+<div class="scrim" id="scrim" onclick="closeDrawer()"></div>
+<aside class="drawer" id="drawer-new">
+  <div class="drawer-head"><h2>Tạo phiên thu thập dữ liệu</h2><button class="ghost icon" onclick="closeDrawer()">✕</button></div>
+  <form id="new-form" class="form" onsubmit="return createSession(event)">
+    <div class="row">
+      <label>Tên phiên<input name="name" placeholder="vd: chuoi_lo1" required></label>
       <label>Nhãn / lớp (label)<input name="label" placeholder="vd: banana_ripe"></label>
-      <label>Ghi chú<input name="notes" placeholder="điều kiện, vị trí, người thực hiện..."></label>
     </div>
-
+    <label>Ghi chú<input name="notes" placeholder="điều kiện, vị trí, người thực hiện..."></label>
     <fieldset><legend>Nguồn dữ liệu</legend>
       <label class="check"><input type="checkbox" name="src_rgb" checked> Camera RGB</label>
-      <label class="check"><input type="checkbox" name="src_thermal" checked> Camera nhiệt (UTi120)</label>
-      <label class="check"><input type="checkbox" name="src_env" checked> Nhiệt độ / độ ẩm (TH10S)</label>
+      <label class="check"><input type="checkbox" name="src_thermal" checked> Camera nhiệt</label>
+      <label class="check"><input type="checkbox" name="src_env" checked> Nhiệt độ / độ ẩm</label>
     </fieldset>
-
     <fieldset><legend>Chế độ ghi</legend>
-      <div class="modes" id="modes">
-        <label class="mode"><input type="radio" name="mode" value="snapshot"><b>Chụp thủ công</b><span>Chụp khi bấm nút / phím Space. Có "chụp lại" ảnh cuối.</span></label>
-        <label class="mode"><input type="radio" name="mode" value="interval" checked><b>Hẹn giờ (time-lapse)</b><span>Mỗi N giây chụp 1 bộ đồng bộ RGB + nhiệt + cảm biến.</span></label>
-        <label class="mode"><input type="radio" name="mode" value="burst"><b>Chuỗi (burst / sequence)</b><span>Chụp K ảnh cách nhau M ms, lặp lại sau mỗi N giây.</span></label>
-        <label class="mode"><input type="radio" name="mode" value="stream"><b>Ghi liên tục (stream)</b><span>Ghi mọi nguồn liên tục theo FPS mục tiêu, có timestamp từng frame.</span></label>
+      <div class="modes">
+        <label class="mode"><input type="radio" name="mode" value="snapshot"><b>Chụp thủ công</b><span>Bấm nút / phím Space. Có "chụp lại".</span></label>
+        <label class="mode"><input type="radio" name="mode" value="interval" checked><b>Hẹn giờ</b><span>Mỗi N giây chụp 1 bộ đồng bộ.</span></label>
+        <label class="mode"><input type="radio" name="mode" value="burst"><b>Chuỗi (burst)</b><span>K ảnh cách M ms, lặp mỗi N giây.</span></label>
+        <label class="mode"><input type="radio" name="mode" value="stream"><b>Ghi liên tục</b><span>Mọi frame có timestamp riêng.</span></label>
       </div>
-      <div class="row3 opt" data-modes="interval burst">
-        <label>Chu kỳ N (giây)<input type="number" name="interval_s" value="60" min="0" step="0.1">
-          <small data-modes="burst">0 = chỉ chụp 1 chuỗi rồi dừng</small></label>
-        <label data-modes="burst">Số ảnh mỗi chuỗi K<input type="number" name="burst_count" value="5" min="1" max="1000"></label>
-        <label data-modes="burst">Khoảng cách M (ms)<input type="number" name="burst_gap_ms" value="500" min="0"></label>
+      <div class="row" data-modes="interval burst">
+        <label>Chu kỳ N (giây)<input type="number" name="interval_s" value="60" min="0" step="0.1"></label>
+        <label data-modes="burst">Số ảnh K<input type="number" name="burst_count" value="5" min="1" max="1000"></label>
+        <label data-modes="burst">Cách nhau M (ms)<input type="number" name="burst_gap_ms" value="500" min="0"></label>
       </div>
-      <div class="row3 opt" data-modes="stream">
+      <small class="muted" data-modes="burst">N = 0: chỉ chụp 1 chuỗi rồi dừng.</small>
+      <div class="row" data-modes="stream">
         <label>FPS RGB<input type="number" name="fps_rgb" value="10" min="0.1" max="60" step="0.1"></label>
         <label>FPS nhiệt<input type="number" name="fps_thermal" value="8" min="0.1" max="25" step="0.1"></label>
-        <label>Định dạng RGB<select name="stream_rgb_format"><option value="jpg">JPG từng frame</option><option value="video">Video MJPG (.mkv)</option></select></label>
-        <label>Độ dài đoạn (giây)<input type="number" name="segment_s" value="300" min="10"></label>
-        <label class="check"><input type="checkbox" name="stream_thermal_color_video" checked> Lưu thêm video màu nhiệt</label>
+        <label>RGB lưu dạng<select name="stream_rgb_format"><option value="jpg">JPG từng frame</option><option value="video">Video MJPG (.mkv)</option></select></label>
+        <label>Độ dài đoạn video (giây)<input type="number" name="segment_s" value="300" min="10"></label>
       </div>
+      <label class="check" data-modes="stream"><input type="checkbox" name="stream_thermal_color_video" checked> Lưu thêm video màu nhiệt</label>
     </fieldset>
-
     <fieldset><legend>Lịch &amp; điều kiện dừng</legend>
-      <div class="row3">
-        <label>Bắt đầu lúc (để trống = ngay)<input type="datetime-local" name="start_at"></label>
+      <div class="row">
+        <label>Bắt đầu lúc (trống = ngay)<input type="datetime-local" name="start_at"></label>
         <label>Dừng khi<select name="stop_type">
-          <option value="manual">Dừng thủ công</option>
-          <option value="duration">Sau thời lượng</option>
-          <option value="count">Đủ số lần chụp</option>
-          <option value="until">Đến thời điểm</option></select></label>
-        <label class="stopopt" data-stop="duration">Thời lượng (phút)<input type="number" name="duration_min" value="60" min="1"></label>
+          <option value="manual">Dừng thủ công</option><option value="duration">Sau thời lượng</option>
+          <option value="count">Đủ số lần chụp</option><option value="until">Đến thời điểm</option></select></label>
+      </div>
+      <div class="row">
+        <label class="stopopt" data-stop="duration">Thời lượng (phút)<input type="number" name="duration_min" value="60" min="0.1" step="0.1"></label>
         <label class="stopopt" data-stop="count">Số lần chụp<input type="number" name="count" value="100" min="1"></label>
         <label class="stopopt" data-stop="until">Dừng lúc<input type="datetime-local" name="until"></label>
       </div>
-      <div class="row3">
+      <div class="row">
         <label class="check"><input type="checkbox" name="win_enabled"> Chỉ ghi trong khung giờ mỗi ngày</label>
         <label>Từ<input type="time" name="win_start" value="06:00"></label>
         <label>Đến<input type="time" name="win_end" value="18:00"></label>
       </div>
     </fieldset>
-
-    <details><summary>Tuỳ chọn nâng cao (định dạng, đồng bộ, failover)</summary>
-      <div class="row3">
+    <details><summary>Nâng cao (định dạng, đồng bộ, failover)</summary>
+      <div class="row">
         <label>Ảnh RGB<select name="rgb_format"><option value="jpg">JPG</option><option value="png">PNG (lossless)</option></select></label>
         <label>Chất lượng JPG<input type="number" name="jpg_quality" value="95" min="50" max="100"></label>
         <label>Dung sai đồng bộ (ms)<input type="number" name="sync_tolerance_ms" value="300" min="20"></label>
-        <label>Ghi log môi trường mỗi (giây, 0 = mọi lần đọc)<input type="number" name="env_log_interval_s" value="0" min="0"></label>
+        <label>Log môi trường mỗi (s, 0 = mọi lần đọc)<input type="number" name="env_log_interval_s" value="0" min="0"></label>
         <label>Số lần thử lại khi thiếu nguồn<input type="number" name="retries" value="3" min="0" max="20"></label>
       </div>
-      <div class="row3">
-        <label class="check"><input type="checkbox" name="th_temp" checked> Nhiệt: ma trận °C (.npy float32)</label>
-        <label class="check"><input type="checkbox" name="th_raw" checked> Nhiệt: raw Y16 (.npy uint16)</label>
-        <label class="check"><input type="checkbox" name="th_color" checked> Nhiệt: ảnh màu (.png)</label>
-        <label class="check"><input type="checkbox" name="require_all"> Bắt buộc đủ mọi nguồn (thiếu thì bỏ lần chụp và thử lại)</label>
-      </div>
+      <label class="check"><input type="checkbox" name="th_temp" checked> Nhiệt: ma trận °C (.npy float32)</label>
+      <label class="check"><input type="checkbox" name="th_raw" checked> Nhiệt: raw Y16 (.npy uint16)</label>
+      <label class="check"><input type="checkbox" name="th_color" checked> Nhiệt: ảnh màu (.png)</label>
+      <label class="check"><input type="checkbox" name="require_all"> Bắt buộc đủ mọi nguồn (thiếu thì bỏ lần chụp, thử lại)</label>
     </details>
-
-    <div class="actions"><span id="form-msg" class="msg"></span><div class="spacer"></div>
-      <button type="submit" class="primary">Bắt đầu phiên</button></div>
+    <p class="hint">Mỗi file sẽ được đặt tên theo thời điểm chụp <code>000001_2026-12-04_17-45-57.801</code>, xếp theo thư mục ngày; manifest có thêm các cột elapsed_s, day_index, hour_of_day, dt_prev_s.</p>
+    <div class="actions"><span id="form-msg" class="msg"></span><div class="spacer"></div><button type="submit" class="primary">Bắt đầu phiên</button></div>
   </form>
-</section>
+</aside>
 
-<!-- ============================== DATA ============================== -->
-<section id="tab-data" class="tab">
-  <div class="data-grid">
-    <div class="panel">
-      <div class="panel-head"><h3>Các phiên đã ghi</h3><div class="spacer"></div><button class="ghost sm" onclick="loadSessions()">Làm mới</button></div>
-      <div id="session-list" class="slist"></div>
-    </div>
-    <div class="panel" id="session-detail"><p class="muted">Chọn một phiên để xem chi tiết.</p></div>
-  </div>
-</section>
+<aside class="drawer" id="drawer-system">
+  <div class="drawer-head"><h2>Cài đặt hệ thống</h2><button class="ghost icon" onclick="closeDrawer()">✕</button></div>
+  <div class="form" id="system-form"></div>
+  <h4>Phần cứng phát hiện được</h4><pre id="hw" class="mono"></pre>
+  <h4>Lịch sử thông báo</h4><div id="notif-list" class="notifs"></div>
+</aside>
 
-<!-- ============================== SETTINGS ============================== -->
-<section id="tab-settings" class="tab">
-  <form id="settings-form" class="panel form" onsubmit="return saveSettings(event)">
-    <h2>Cài đặt</h2>
-    <fieldset><legend>Camera RGB</legend>
-      <div class="row3">
-        <label class="check"><input type="checkbox" name="rgb.enabled"> Bật</label>
-        <label>Thiết bị (auto hoặc /dev/videoX)<input name="rgb.device"></label>
-        <label>Độ phân giải rộng<input type="number" name="rgb.width"></label>
-        <label>Độ phân giải cao<input type="number" name="rgb.height"></label>
-        <label>FPS<input type="number" name="rgb.fps"></label>
-        <label>FOURCC<input name="rgb.fourcc"></label>
-        <label>Xoay<select name="rgb.rotate"><option>0</option><option>90</option><option>180</option><option>270</option></select></label>
-        <label class="check"><input type="checkbox" name="rgb.flip"> Lật ngang</label>
-      </div>
-    </fieldset>
-    <fieldset><legend>Camera nhiệt</legend>
-      <div class="row3">
-        <label class="check"><input type="checkbox" name="thermal.enabled"> Bật</label>
-        <label>Độ phát xạ (emissivity)<input type="number" step="0.01" min="0.1" max="1" name="thermal.emissivity"></label>
-        <label>Bảng màu<select name="thermal.palette"><option value="0">Iron</option><option value="1">Rainbow</option><option value="2">White hot</option><option value="3">Black hot</option><option value="4">Jet</option><option value="5">Inferno</option></select></label>
-        <label class="check"><input type="checkbox" name="thermal.auto_shutter"> Tự động shutter/NUC</label>
-        <label>Xoay<select name="thermal.rotate"><option>0</option><option>90</option><option>180</option><option>270</option></select></label>
-        <label class="check"><input type="checkbox" name="thermal.flip"> Lật ngang</label>
-      </div>
-    </fieldset>
-    <fieldset><legend>Cảm biến TH10S (Modbus RTU)</legend>
-      <div class="row3">
-        <label class="check"><input type="checkbox" name="env.enabled"> Bật</label>
-        <label>Cổng (auto hoặc /dev/ttyUSBx)<input name="env.port"></label>
-        <label>Baud<select name="env.baud"><option>1200</option><option>2400</option><option>4800</option><option>9600</option><option>19200</option></select></label>
-        <label>Địa chỉ slave<input type="number" name="env.address" min="1" max="247"></label>
-        <label>Chu kỳ đọc (giây)<input type="number" step="0.5" min="0.5" name="env.poll_interval_s"></label>
-      </div>
-    </fieldset>
-    <fieldset><legend>Thông báo email (Gmail app password)</legend>
-      <div class="row3">
-        <label class="check"><input type="checkbox" name="notify.enabled"> Bật thông báo</label>
-        <label>Tài khoản Gmail gửi<input name="notify.smtp_user" placeholder="you@gmail.com"></label>
-        <label>Người nhận (phân cách bằng dấu phẩy)<input name="notify.recipients"></label>
-        <label>Báo thiết bị lỗi sau (giây)<input type="number" name="notify.device_down_grace_s" min="10"></label>
-        <label>Lặp lại cảnh báo sau (phút)<input type="number" name="notify.repeat_after_min" min="1"></label>
-        <label class="check"><input type="checkbox" name="notify.on_session_events"> Báo khi phiên bắt đầu / kết thúc</label>
-      </div>
-      <p class="muted" id="pw-state"></p>
-      <button type="button" class="ghost" onclick="testMail()">Gửi email thử</button> <span id="mail-msg" class="msg"></span>
-    </fieldset>
-    <fieldset><legend>Lưu trữ &amp; watchdog</legend>
-      <div class="row3">
-        <label>Tạm dừng phiên khi dung lượng trống &lt; (GB)<input type="number" step="0.5" name="storage.min_free_gb"></label>
-        <label>Cảnh báo khi trống &lt; (GB)<input type="number" step="1" name="storage.warn_free_gb"></label>
-        <label>Thiết bị không có dữ liệu sau (giây) → kết nối lại<input type="number" name="watchdog.stale_s"></label>
-        <label>Thread treo sau (giây) → tự khởi động lại dịch vụ<input type="number" name="watchdog.exit_on_hang_s"></label>
-        <label>FPS xem trực tiếp<input type="number" name="ui.preview_fps" min="1" max="30"></label>
-      </div>
-    </fieldset>
-    <div class="actions"><span id="settings-msg" class="msg"></span><div class="spacer"></div><button class="primary" type="submit">Lưu cài đặt</button></div>
-    <fieldset><legend>Phần cứng phát hiện được</legend><pre id="hw"></pre></fieldset>
-    <fieldset><legend>Lịch sử thông báo</legend><div id="notif-list" class="notifs"></div></fieldset>
-  </form>
-</section>
+<aside class="drawer wide" id="drawer-logs">
+  <div class="drawer-head"><h2>Nhật ký hệ thống</h2><div class="spacer"></div><button class="ghost sm" onclick="loadLogs()">Làm mới</button><button class="ghost icon" onclick="closeDrawer()">✕</button></div>
+  <pre id="logbox" class="logbox"></pre>
+</aside>
 
-<!-- ============================== LOGS ============================== -->
-<section id="tab-logs" class="tab">
-  <div class="panel"><div class="panel-head"><h3>Nhật ký hệ thống</h3><div class="spacer"></div><button class="ghost sm" onclick="loadLogs()">Làm mới</button></div>
-    <pre id="logbox" class="logbox"></pre></div>
-</section>
-</main>
+<div id="tip" class="tip" hidden></div>
 <div id="toast"></div>
 <script src="/static/app.js"></script>
 </body>

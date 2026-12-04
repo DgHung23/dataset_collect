@@ -45,6 +45,7 @@ import numpy as np
 from . import config
 from .devices.manager import DeviceManager
 from .notifier import notifier
+from .timefmt import day_folder, file_stamp, jpeg_add_exif, png_add_text, png_time_meta, time_columns, tz_info
 from .util import (atomic_write_bytes, atomic_write_json, disk_free_gb, mkdirs, now_iso, own, parse_iso,
                    read_json, safe_name)
 
@@ -55,14 +56,18 @@ MODES = ("snapshot", "interval", "burst", "stream")
 ACTIVE = ("scheduled", "running", "waiting", "paused")
 RESUMABLE = ("scheduled", "running", "waiting")
 
+TIME_COLS = ["timestamp", "unix_ts", "utc", "date", "time", "hour_of_day", "elapsed_s", "day_index", "dt_prev_s"]
 MANIFEST_COLS = [
-    "index", "burst_id", "burst_pos", "trigger", "timestamp", "unix_ts", "label",
+    "index", *TIME_COLS, "label", "trigger", "burst_id", "burst_pos",
     "rgb_file", "rgb_ts", "rgb_skew_ms",
     "thermal_temp_file", "thermal_raw_file", "thermal_color_file", "thermal_ts", "thermal_skew_ms",
     "thermal_min_c", "thermal_max_c", "thermal_mean_c", "thermal_center_c", "thermal_fpa_c",
     "env_ts", "env_temperature_c", "env_humidity_pct",
     "missing",
 ]
+ENV_COLS = ["timestamp", "unix_ts", "utc", "date", "time", "hour_of_day", "elapsed_s", "day_index",
+            "temperature_c", "humidity_pct"]
+STREAM_COLS = ["frame", "timestamp", "unix_ts", "utc", "time", "hour_of_day", "elapsed_s", "file", "frame_in_file"]
 
 DEFAULT_SESSION: dict[str, Any] = {
     "name": "",
@@ -171,6 +176,8 @@ class Session:
         self._missing_streak: dict[str, int] = {s: 0 for s in SOURCES}
         self._next_index = self._scan_next_index()
         self._last_save = 0.0
+        self._csv_headers: dict[Path, list[str]] = {}
+        self._prev_cap_ts = parse_iso(state.get("last_capture_at"))
         self._recorders: dict[str, "_StreamWriter"] = {}
 
     # ----------------------------------------------------------- persistence
@@ -213,13 +220,23 @@ class Session:
             except OSError:
                 pass
         for sub in ("rgb", "thermal"):
-            d = self.path / sub
-            if d.is_dir():
-                for fn in os.listdir(d):
+            for _root, _dirs, files in os.walk(self.path / sub):
+                for fn in files:
                     m = re.match(r"(\d+)", fn)
                     if m:
                         hi = max(hi, int(m.group(1)))
         return hi + 1
+
+    @property
+    def t0(self) -> float | None:
+        """Time origin of the session (first real start); elapsed_s / day_index count from here."""
+        v = self.state.get("t0_unix")
+        if v:
+            return float(v)
+        return parse_iso(self.state.get("started_at"))
+
+    def time_cols(self, ts: float, prev: float | None = None) -> dict:
+        return {"timestamp": now_iso(ts), "unix_ts": f"{ts:.3f}", **time_columns(ts, self.t0, prev)}
 
     def _set(self, **kw) -> None:
         with self._lock:
@@ -291,6 +308,10 @@ class Session:
                         pass
             self._write_manifest(rows[:-1])
             self._next_index = idx
+            try:
+                self._prev_cap_ts = float(rows[-2]["unix_ts"]) if len(rows) > 1 else None
+            except (KeyError, ValueError):
+                self._prev_cap_ts = None
             self.state["captures"] = max(0, int(self.state.get("captures", 0)) - 1)
             self.event(f"capture #{idx} deleted for retake")
         self.trigger("retake")
@@ -336,7 +357,8 @@ class Session:
             start = parse_iso(self.cfg.get("start_at")) or 0
             if time.time() < start:
                 return False
-            self._set(status="running", started_at=self.state.get("started_at") or now_iso())
+            self._set(status="running", started_at=self.state.get("started_at") or now_iso(),
+                      t0_unix=self.state.get("t0_unix") or time.time())
             self.event("scheduled start reached")
             self.mgr.session_mail(self, "started", "Scheduled session started.")
         if status == "paused":
@@ -497,37 +519,49 @@ class Session:
 
     def _write_capture(self, idx: int, got: dict, t_req: float, trigger: str,
                        burst: tuple[int, int] | None, missing: list[str]) -> dict:
-        name = f"{idx:06d}"
+        # every file of one capture shares the stem "<index>_<YYYY-mm-dd_HH-MM-SS.mmm>" and sits
+        # in a per-day folder, so names alone sort and group the data in time
+        day = day_folder(t_req)
+        stem = f"{idx:06d}_{file_stamp(t_req)}"
+        label = self.cfg.get("label", "")
         row: dict[str, Any] = {c: "" for c in MANIFEST_COLS}
-        row.update(index=idx, trigger=trigger, timestamp=now_iso(t_req), unix_ts=f"{t_req:.3f}",
-                   label=self.cfg.get("label", ""), missing=";".join(missing))
+        row.update(index=idx, trigger=trigger, label=label, missing=";".join(missing),
+                   **self.time_cols(t_req, self._prev_cap_ts))
+        self._prev_cap_ts = t_req
         if burst:
             row["burst_id"], row["burst_pos"] = burst
+        desc = f"{self.cfg.get('name', '')} #{idx} {label}".strip()
         if "rgb" in got:
             s = got["rgb"]
             ext = self.cfg["rgb_format"]
             params = [cv2.IMWRITE_JPEG_QUALITY, self.cfg["jpg_quality"]] if ext == "jpg" else [cv2.IMWRITE_PNG_COMPRESSION, 3]
             ok, buf = cv2.imencode("." + ext, s.data["image"], params)
             if ok:
-                rel = f"rgb/{name}.{ext}"
-                atomic_write_bytes(self.path / rel, buf.tobytes(), fsync=False)
+                data = buf.tobytes()
+                data = jpeg_add_exif(data, s.ts, desc) if ext == "jpg" else \
+                    png_add_text(data, png_time_meta(s.ts, {"Description": desc}))
+                rel = f"rgb/{day}/{stem}.{ext}"
+                atomic_write_bytes(self.path / rel, data, fsync=False)
                 row.update(rgb_file=rel, rgb_ts=now_iso(s.ts), rgb_skew_ms=round((s.ts - t_req) * 1000))
         if "thermal" in got:
             s = got["thermal"]
             ts_cfg = self.cfg["thermal_save"]
             if ts_cfg.get("temp_npy", True):
-                rel = f"thermal/{name}_temp.npy"
+                rel = f"thermal/{day}/{stem}_temp.npy"
                 atomic_write_bytes(self.path / rel, _npy_bytes(s.data["temp"].astype(np.float32)), fsync=False)
                 row["thermal_temp_file"] = rel
             if ts_cfg.get("raw_npy", True):
-                rel = f"thermal/{name}_raw.npy"
+                rel = f"thermal/{day}/{stem}_raw.npy"
                 atomic_write_bytes(self.path / rel, _npy_bytes(s.data["y16"].astype(np.uint16)), fsync=False)
                 row["thermal_raw_file"] = rel
             if ts_cfg.get("color_png", True):
                 ok, buf = cv2.imencode(".png", s.data["color"])
                 if ok:
-                    rel = f"thermal/{name}_color.png"
-                    atomic_write_bytes(self.path / rel, buf.tobytes(), fsync=False)
+                    m = s.data["meta"]
+                    rel = f"thermal/{day}/{stem}_color.png"
+                    meta = png_time_meta(s.ts, {"Description": desc,
+                                                "ColorRange": f"{m.get('color_min_c')}..{m.get('color_max_c')} C"})
+                    atomic_write_bytes(self.path / rel, png_add_text(buf.tobytes(), meta), fsync=False)
                     row["thermal_color_file"] = rel
             m = s.data["meta"]
             row.update(thermal_ts=now_iso(s.ts), thermal_skew_ms=round((s.ts - t_req) * 1000),
@@ -601,7 +635,6 @@ class Session:
         w = self.dev["env"]
         seq = 0
         last_write = 0.0
-        cols = ["timestamp", "unix_ts", "temperature_c", "humidity_pct"]
         while not self._stop_req.is_set():
             s = w.wait_new(seq, timeout=1.0)
             if s is None:
@@ -613,14 +646,19 @@ class Session:
             if every and s.ts - last_write < every:
                 continue
             last_write = s.ts
-            self._append_csv(self.path / "env.csv", cols, {
-                "timestamp": now_iso(s.ts), "unix_ts": f"{s.ts:.3f}",
-                "temperature_c": _fmt(s.data.get("temperature_c")), "humidity_pct": _fmt(s.data.get("humidity_pct"))})
+            row = self.time_cols(s.ts)
+            row.update(temperature_c=_fmt(s.data.get("temperature_c")), humidity_pct=_fmt(s.data.get("humidity_pct")))
+            self._append_csv(self.path / "env.csv", ENV_COLS, row)
 
     # ------------------------------------------------------------------ csv
     def _append_csv(self, path: Path, cols: list[str], row: dict) -> None:
         with self._lock:
             new = not path.exists() or path.stat().st_size == 0
+            if not new:   # older sessions may have another column set: keep the file's header
+                if path not in self._csv_headers:
+                    with open(path, newline="", encoding="utf-8") as f:
+                        self._csv_headers[path] = next(csv.reader(f), cols)
+                cols = self._csv_headers[path]
             with open(path, "a", newline="", encoding="utf-8") as f:
                 w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
                 if new:
@@ -640,7 +678,9 @@ class Session:
 
     def _write_manifest(self, rows: list[dict]) -> None:
         buf = io.StringIO()
-        w = csv.DictWriter(buf, fieldnames=MANIFEST_COLS, extrasaction="ignore", lineterminator="\r\n")
+        cols = list(rows[0].keys()) if rows else MANIFEST_COLS
+        self._csv_headers.pop(self.path / "manifest.csv", None)
+        w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore", lineterminator="\r\n")
         w.writeheader()
         w.writerows(rows)
         atomic_write_bytes(self.path / "manifest.csv", buf.getvalue().encode("utf-8"))
@@ -651,7 +691,8 @@ class Session:
             st = dict(self.state)
         st.pop("recent_events", None)
         return {"id": self.id, "name": self.cfg.get("name"), "label": self.cfg.get("label"),
-                "mode": self.cfg["mode"], "sources": self.cfg["sources"], "state": st}
+                "mode": self.cfg["mode"], "sources": self.cfg["sources"], "start_at": self.cfg.get("start_at"),
+                "state": st}
 
     def detail(self) -> dict:
         with self._lock:
@@ -659,7 +700,15 @@ class Session:
 
 
 class _StreamWriter:
-    """Continuous recorder for one source (rgb or thermal) in stream mode."""
+    """Continuous recorder for one source (rgb or thermal) in stream mode.
+
+    Layout (all names carry the local time of their first frame):
+      stream/rgb/<day>/<HH>/<frame>_<stamp>.jpg            (jpg mode)
+      stream/rgb/<day>/seg_<n>_<stamp>_rgb.mkv             (video mode)
+      stream/thermal/<day>/chunk_<n>_<stamp>.npz           ts[], temp[N,H,W] °C, raw[N,H,W] Y16
+      stream/thermal/<day>/seg_<n>_<stamp>_thermal_color.mkv
+      stream/<src>_frames.csv                              one row per frame with its exact time
+    """
 
     def __init__(self, sess: Session, src: str) -> None:
         self.s = sess
@@ -672,11 +721,14 @@ class _StreamWriter:
         self._t = threading.Thread(target=self._run_safe, name=f"stream-{src}-{sess.id}", daemon=True)
         self._video: cv2.VideoWriter | None = None
         self._seg_start = 0.0
-        self._seg_no = self._next_segment_no()
+        self._seg_day = ""
+        self._seg_no = _max_num(self.dir, r"seg_(\d+)") + 1
+        self._chunk_no = _max_num(self.dir, r"chunk_(\d+)")
         self._seg_frame = 0
         self._chunk: list[tuple[float, np.ndarray, np.ndarray]] = []
         self._chunk_start = 0.0
         self._logs: dict[str, _CsvLog] = {}
+        self._prev_ts: float | None = None
 
     def start(self) -> None:
         self._t.start()
@@ -684,14 +736,6 @@ class _StreamWriter:
     def stop(self) -> None:
         self._stop.set()
         self._t.join(10)
-
-    def _next_segment_no(self) -> int:
-        hi = 0
-        for fn in os.listdir(self.dir):
-            m = re.match(r"(?:seg|chunk)_(\d+)", fn)
-            if m:
-                hi = max(hi, int(m.group(1)))
-        return hi + 1
 
     def _run_safe(self) -> None:
         try:
@@ -727,45 +771,43 @@ class _StreamWriter:
             if smp.ts < next_t:
                 continue
             next_t = max(next_t + period, smp.ts - period / 2) if next_t else smp.ts + period
+            self.frames += 1
             if self.src == "rgb":
                 self._write_rgb(smp)
             else:
                 self._write_thermal(smp)
-            self.frames += 1
 
     # --- rgb: jpg per frame or segmented video
     def _write_rgb(self, smp) -> None:
         img = smp.data["image"]
         if self.cfg["stream_rgb_format"] == "video":
-            self._video_frame(img, smp.ts, "rgb")
-        else:
-            now = time.time()
-            if not self._seg_start:
-                self._seg_start = now
-            elif now - self._seg_start >= float(self.cfg["segment_s"]):
-                self._seg_no += 1
-                self._seg_start = now
-            sub = mkdirs(self.dir / f"seg_{self._seg_no:04d}")
-            fn = f"{self.frames + 1:07d}.jpg"
-            ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, self.cfg["jpg_quality"]])
-            if ok:
-                atomic_write_bytes(sub / fn, buf.tobytes(), fsync=False)
-                self._index_row(smp.ts, f"stream/rgb/seg_{self._seg_no:04d}/{fn}", "")
+            self._video_frame(img, smp.ts, "rgb", self.frames)
+            return
+        hour = time.strftime("%H", time.localtime(smp.ts))
+        rel = f"stream/rgb/{day_folder(smp.ts)}/{hour}/{self.frames:07d}_{file_stamp(smp.ts)}.jpg"
+        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, self.cfg["jpg_quality"]])
+        if ok:
+            atomic_write_bytes(self.s.path / rel, jpeg_add_exif(buf.tobytes(), smp.ts), fsync=False)
+            self._index_row("rgb_frames.csv", smp.ts, rel, "", self.frames)
 
-    def _video_frame(self, img: np.ndarray, ts: float, kind: str) -> None:
-        if self._video is not None and time.time() - self._seg_start >= float(self.cfg["segment_s"]):
+    def _video_frame(self, img: np.ndarray, ts: float, kind: str, frame_no: int) -> None:
+        day = day_folder(ts)
+        if self._video is not None and (time.time() - self._seg_start >= float(self.cfg["segment_s"])
+                                        or day != self._seg_day):
             self._close_segment()
         if self._video is None:
             h, w = img.shape[:2]
-            name = f"seg_{self._seg_no:04d}_{kind}.mkv"
-            self._video_path = self.dir / name
+            sub = mkdirs(self.dir / day)
+            name = f"seg_{self._seg_no:04d}_{file_stamp(ts)}_{kind}.mkv"
+            self._video_path = sub / name
             vw = cv2.VideoWriter(str(self._video_path), cv2.VideoWriter_fourcc(*"MJPG"), self.fps, (w, h))
             if not vw.isOpened():
                 raise RuntimeError(f"cannot open video writer {name}")
-            self._video, self._seg_start, self._seg_frame = vw, time.time(), 0
-            self._video_rel = f"stream/{self.src}/{name}"
+            self._video, self._seg_start, self._seg_frame, self._seg_day = vw, time.time(), 0, day
+            self._video_rel = f"stream/{self.src}/{day}/{name}"
         self._video.write(img)
-        self._index_row(ts, self._video_rel, str(self._seg_frame))
+        csv_name = "rgb_frames.csv" if self.src == "rgb" else "thermal_color_video.csv"
+        self._index_row(csv_name, ts, self._video_rel, str(self._seg_frame), frame_no)
         self._seg_frame += 1
 
     def _close_segment(self) -> None:
@@ -777,12 +819,14 @@ class _StreamWriter:
 
     # --- thermal: compressed npz chunks (temperature + raw) + optional color video
     def _write_thermal(self, smp) -> None:
+        if self._chunk and day_folder(self._chunk[0][0]) != day_folder(smp.ts):
+            self._flush_chunk()          # chunks never cross midnight
         if not self._chunk:
             self._chunk_start = time.time()
-        self._chunk.append((smp.ts, smp.data["temp"], smp.data["y16"]))
+        self._chunk.append((smp.ts, smp.data["temp"], smp.data["y16"], self.frames))
         if self.cfg.get("stream_thermal_color_video", True):
             color = cv2.resize(smp.data["color"], None, fx=4, fy=4, interpolation=cv2.INTER_NEAREST)
-            self._video_frame(color, smp.ts, "thermal_color")
+            self._video_frame(color, smp.ts, "thermal_color", self.frames)
         if time.time() - self._chunk_start >= 10 or len(self._chunk) >= 300:
             self._flush_chunk()
 
@@ -790,35 +834,36 @@ class _StreamWriter:
         if not self._chunk:
             return
         chunk, self._chunk = self._chunk, []
-        no = self._next_chunk_no()
-        name = f"chunk_{no:06d}.npz"
+        self._chunk_no += 1
+        t_first = chunk[0][0]
+        rel = f"stream/thermal/{day_folder(t_first)}/chunk_{self._chunk_no:06d}_{file_stamp(t_first)}.npz"
         buf = io.BytesIO()
         np.savez_compressed(buf, ts=np.array([c[0] for c in chunk], np.float64),
+                            frame=np.array([c[3] for c in chunk], np.int64),
                             temp=np.stack([c[1] for c in chunk]).astype(np.float32),
                             raw=np.stack([c[2] for c in chunk]).astype(np.uint16))
-        atomic_write_bytes(self.dir / name, buf.getvalue())
+        atomic_write_bytes(self.s.path / rel, buf.getvalue())
         for i, c in enumerate(chunk):
-            self._index_row(c[0], f"stream/thermal/{name}", str(i), chunk_file=True)
+            self._index_row("thermal_frames.csv", c[0], rel, str(i), c[3])
 
-    def _next_chunk_no(self) -> int:
-        n = getattr(self, "_chunk_no", None)
-        if n is None:
-            n = 0
-            for fn in os.listdir(self.dir):
-                m = re.match(r"chunk_(\d+)\.npz$", fn)
-                if m:
-                    n = max(n, int(m.group(1)))
-        self._chunk_no = n + 1
-        return self._chunk_no
-
-    def _index_row(self, ts: float, file: str, pos: str, chunk_file: bool = False) -> None:
-        name = "thermal_frames.csv" if (self.src == "thermal" and chunk_file) else \
-            ("thermal_color_video.csv" if self.src == "thermal" else "rgb_frames.csv")
+    def _index_row(self, name: str, ts: float, file: str, pos: str, frame_no: int) -> None:
         lg = self._logs.get(name)
         if lg is None:
-            lg = self._logs[name] = _CsvLog(self.s.path / "stream" / name,
-                                            ["timestamp", "unix_ts", "file", "frame_in_file"])
-        lg.write({"timestamp": now_iso(ts), "unix_ts": f"{ts:.3f}", "file": file, "frame_in_file": pos})
+            lg = self._logs[name] = _CsvLog(self.s.path / "stream" / name, STREAM_COLS)
+        row = self.s.time_cols(ts)
+        row.update(frame=frame_no, file=file, frame_in_file=pos)
+        lg.write(row)
+
+
+def _max_num(root: Path, pattern: str) -> int:
+    rx = re.compile(pattern)
+    hi = 0
+    for _r, _d, files in os.walk(root):
+        for fn in files:
+            m = rx.match(fn)
+            if m:
+                hi = max(hi, int(m.group(1)))
+    return hi
 
 
 class _CsvLog:
@@ -829,6 +874,9 @@ class _CsvLog:
 
     def __init__(self, path: Path, cols: list[str]) -> None:
         new = not path.exists() or path.stat().st_size == 0
+        if not new:   # resuming: keep the existing header
+            with open(path, newline="", encoding="utf-8") as f:
+                cols = next(csv.reader(f), cols)
         self.f = open(path, "a", newline="", encoding="utf-8")
         if new:
             own(path)
@@ -863,6 +911,59 @@ def _npy_bytes(arr: np.ndarray) -> bytes:
 
 def _fmt(v) -> str:
     return "" if v is None else f"{v:.1f}"
+
+
+def write_readme(s: "Session") -> None:
+    """Human readable description of the dataset folder (time conventions first)."""
+    c, st = s.cfg, s.state
+    tz = st.get("timezone") or tz_info()
+    srcs = ", ".join(k for k, v in c["sources"].items() if v)
+    th = (st.get("settings_at_start") or {}).get("thermal", {})
+    lines = [
+        f"Dataset session: {s.id}",
+        f"Name: {c.get('name')}    Label: {c.get('label')}",
+        f"Notes: {c.get('notes')}",
+        f"Mode: {c['mode']}    Sources: {srcs}",
+        f"Created: {st.get('created_at')}    Started: {st.get('started_at')}",
+        "",
+        "TIME CONVENTIONS",
+        f"  All local times are {tz.get('name')} (UTC{tz.get('utc_offset')}); every CSV also has unix_ts",
+        "  (seconds since epoch, UTC) and utc (ISO, Z) so data can be aligned with any other source.",
+        "  elapsed_s   = seconds since the session time origin (t0 = first start, " + str(st.get("t0_unix")) + ")",
+        "  day_index   = calendar day of the session, 1 = day of t0 (useful for multi-day ripening runs)",
+        "  hour_of_day = local clock hour as a decimal (17.5 = 17:30), for daily cycles",
+        "  dt_prev_s   = seconds since the previous capture (gaps show device/service outages)",
+        "  File names start with the capture index and the local time of the capture request:",
+        "      <index>_<YYYY-mm-dd>_<HH-MM-SS.mmm>  and are grouped in per-day folders.",
+        "  All files of one capture share that stem; per-source exact times and their skew",
+        "  against the request (ms) are in manifest.csv (rgb_ts / thermal_ts / env_ts).",
+        "  JPEG files carry EXIF DateTimeOriginal + SubSecTimeOriginal + OffsetTimeOriginal,",
+        "  PNG files a 'Creation Time' text chunk.",
+        "",
+        "FILES",
+        "  manifest.csv   one row per synchronized capture (snapshot / interval / burst modes)",
+        "  env.csv        temperature (°C) / humidity (%RH) log of the TH10S for the whole session",
+        "  events.log     start / stop / pause / device problems / automatic resumes",
+        "  session.json   full configuration, device settings at start, counters",
+        "  rgb/<day>/<stem>.jpg|png                 RGB image",
+        "  thermal/<day>/<stem>_temp.npy            float32 °C, filtered (see below)",
+        "  thermal/<day>/<stem>_raw.npy             uint16 raw Y16 sensor values, unfiltered",
+        "  thermal/<day>/<stem>_color.png           false-color preview",
+        "  stream/...                               stream mode, see stream/*_frames.csv (one row per frame)",
+        "",
+        "THERMAL PROCESSING (at session start)",
+        f"  emissivity={th.get('emissivity')}  destripe={th.get('destripe')} (strength {th.get('destripe_strength')})",
+        f"  temporal average={th.get('avg_frames')} frames  vendor TFF={th.get('tff_std')}  spatial sigma={th.get('spatial_sigma')}",
+        f"  flat-field={th.get('flatfield')}  color={th.get('color_mode')} {th.get('color_min')}..{th.get('color_max')} °C",
+        f"  rotate={th.get('rotate')} flip={th.get('flip')}",
+        "",
+        "Python example:",
+        "  import pandas as pd, numpy as np",
+        "  m = pd.read_csv('manifest.csv', parse_dates=['timestamp'])",
+        "  t = np.load(m.thermal_temp_file[0])   # 2-D array in °C",
+    ]
+    text = "\n".join(lines) + "\n"
+    atomic_write_bytes(s.path / "README.txt", text.encode("utf-8"))
 
 
 class Recorder:
@@ -920,11 +1021,15 @@ class Recorder:
             "status": "scheduled" if scheduled else "running",
             "created_at": now_iso(),
             "started_at": None if scheduled else now_iso(),
+            "t0_unix": None if scheduled else time.time(),
+            "timezone": tz_info(),
+            "settings_at_start": {k: config.settings.get(k) for k in ("rgb", "thermal", "env")},
             "captures": 0, "failed_captures": 0, "partial_captures": 0,
             "devices_at_start": {k: {"state": v["state"], "info": v["info"]} for k, v in self.dev.status().items()},
         }
         s = Session(path.name, path, cfg, state, self.dev, self)
         s.save()
+        write_readme(s)
         s.event(f"session created: mode={cfg['mode']} sources={[k for k, v in cfg['sources'].items() if v]}"
                 + (f" scheduled for {cfg['start_at']}" if scheduled else ""))
         with self._lock:

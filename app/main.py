@@ -3,13 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import csv
 import logging
 import logging.handlers
 import os
 import secrets
 import time
-import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -22,8 +20,10 @@ from .devices.env import list_serial_ports
 from .devices.manager import DeviceManager
 from .devices.rgb import list_video_devices
 from .notifier import notifier
-from .recorder import MANIFEST_COLS, Recorder, SessionError
-from .util import dir_size_bytes, disk_free_gb, mkdirs, now_iso, own_tree
+from . import dataset
+from .recorder import Recorder, SessionError
+from .timefmt import file_stamp
+from .util import dir_size_bytes, disk_free_gb, mkdirs, now_iso, own_tree, parse_iso
 
 # ------------------------------------------------------------------ logging
 mkdirs(config.LOG_DIR)
@@ -119,6 +119,7 @@ def status():
 
 @app.get("/api/env/history")
 def env_history(minutes: float = 60):
+    minutes = min(max(minutes, 1), 1440)
     w = devices["env"]
     hist = getattr(w, "history", [])
     cut = time.time() - minutes * 60
@@ -134,10 +135,17 @@ def restart_device(name: str):
 
 @app.post("/api/thermal/{action}")
 def thermal_action(action: str):
-    if action not in ("shutter", "nuc"):
+    if action not in ("shutter", "nuc", "flatfield", "flatfield_clear"):
         raise HTTPException(404)
     devices["thermal"].request_action(action)
     return {"ok": True}
+
+
+@app.get("/api/rgb/controls")
+def rgb_controls():
+    w = devices["rgb"]
+    return {"controls": w.controls(), "formats": w.formats(), "error": getattr(w, "control_error", ""),
+            "saved": config.settings.get("rgb").get("controls", {})}
 
 
 @app.get("/api/hardware")
@@ -266,17 +274,32 @@ def delete_session(sid: str):
     return {"ok": True}
 
 
+def _t(v: str | None) -> float | None:
+    """Accept unix seconds or ISO local time."""
+    if v in (None, ""):
+        return None
+    try:
+        return float(v)
+    except ValueError:
+        t = parse_iso(v)
+        if t is None:
+            raise HTTPException(400, f"bad time: {v}")
+        return t
+
+
 @app.get("/api/sessions/{sid}/captures")
-def captures(sid: str, offset: int = 0, limit: int = 60, order: str = "desc"):
+def captures(sid: str, offset: int = 0, limit: int = 60, order: str = "desc",
+             start: str | None = None, end: str | None = None):
     s = recorder.get(sid)
-    p = s.path / "manifest.csv"
-    rows: list[dict] = []
-    if p.exists():
-        with open(p, newline="", encoding="utf-8") as f:
-            rows = list(csv.DictReader(f))
+    rows = dataset.in_range(dataset.read_rows(s.path / "manifest.csv"), _t(start), _t(end))
     if order == "desc":
-        rows.reverse()
-    return {"total": len(rows), "columns": MANIFEST_COLS, "rows": rows[offset:offset + limit]}
+        rows = rows[::-1]
+    return {"total": len(rows), "rows": rows[offset:offset + limit]}
+
+
+@app.get("/api/sessions/{sid}/timeline")
+def timeline(sid: str, bins: int = 240):
+    return dataset.timeline(recorder.get(sid), max(20, min(1000, bins)))
 
 
 @app.get("/api/sessions/{sid}/events")
@@ -325,56 +348,14 @@ def session_thumb(sid: str, rel: str, w: int = 320):
     return Response(buf.tobytes(), media_type="image/jpeg", headers={"Cache-Control": "max-age=3600"})
 
 
-class _ZipSink:
-    """Write-only file object that hands zip bytes to a generator."""
-
-    def __init__(self) -> None:
-        self.buf = bytearray()
-        self.pos = 0
-
-    def write(self, b) -> int:
-        self.buf += b
-        self.pos += len(b)
-        return len(b)
-
-    def tell(self) -> int:
-        return self.pos
-
-    def flush(self) -> None:
-        pass
-
-    def take(self) -> bytes:
-        out = bytes(self.buf)
-        self.buf.clear()
-        return out
-
-
-def _zip_stream(root: Path, prefix: str):
-    sink = _ZipSink()
-    with zipfile.ZipFile(sink, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
-        for dirpath, _dirs, files in os.walk(root):
-            for fn in sorted(files):
-                if fn.startswith(".tmp_"):
-                    continue
-                full = Path(dirpath) / fn
-                arc = f"{prefix}/{full.relative_to(root).as_posix()}"
-                try:
-                    with open(full, "rb") as src, zf.open(arc, "w", force_zip64=True) as dst:
-                        while chunk := src.read(1 << 20):
-                            dst.write(chunk)
-                            if len(sink.buf) > (4 << 20):
-                                yield sink.take()
-                except OSError:
-                    continue
-                yield sink.take()
-    yield sink.take()
-
-
 @app.get("/api/sessions/{sid}/download.zip")
-def download(sid: str):
+def download(sid: str, start: str | None = None, end: str | None = None):
     s = recorder.get(sid)
-    return StreamingResponse(_zip_stream(s.path, s.id), media_type="application/zip",
-                             headers={"Content-Disposition": f'attachment; filename="{s.id}.zip"'})
+    t0, t1 = _t(start), _t(end)
+    plan = dataset.export_plan(s, t0, t1)
+    name = s.id if t0 is None and t1 is None else         f"{s.id}__{file_stamp(t0) if t0 else 'start'}__{file_stamp(t1) if t1 else 'end'}"
+    return StreamingResponse(dataset.zip_stream(plan, name), media_type="application/zip",
+                             headers={"Content-Disposition": f'attachment; filename="{name}.zip"'})
 
 
 # ---------------------------------------------------------------------- ui

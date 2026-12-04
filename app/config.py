@@ -41,6 +41,7 @@ DEFAULTS: dict[str, Any] = {
         "fourcc": "MJPG",
         "rotate": 0,               # 0/90/180/270, applied before saving
         "flip": False,
+        "controls": {},            # V4L2 controls, e.g. {"auto_exposure": 1, "exposure_time_absolute": 300}
     },
     "thermal": {
         "enabled": True,
@@ -50,6 +51,18 @@ DEFAULTS: dict[str, Any] = {
         "fail_limit": 60,          # consecutive empty reads before a full reconnect
         "rotate": 0,
         "flip": False,
+        # noise reduction (see devices/thermal_filters.py)
+        "destripe": True,          # remove horizontal / vertical line noise
+        "destripe_strength": 1.0,
+        "avg_frames": 4,           # rolling temporal average
+        "tff_std": 5,              # vendor motion-adaptive temporal filter (1-200)
+        "spatial_sigma": 0.0,      # optional Gaussian smoothing
+        "flatfield": True,         # use the captured fixed-pattern map if there is one
+        "shutter_interval_s": 0,   # >0: force a dark-frame refresh this often
+        # color rendering of the saved / displayed image
+        "color_mode": "auto",      # auto (1-99 percentile) | fixed
+        "color_min": 15.0,
+        "color_max": 40.0,
     },
     "env": {
         "enabled": True,
@@ -107,12 +120,15 @@ class Settings:
             old = copy.deepcopy(self._data)
             clean = {k: v for k, v in patch.items() if k in DEFAULTS and isinstance(v, dict)}
             self._data = deep_merge(self._data, clean)
+            # V4L2 control sets are replaced, not merged (removing a key = back to camera default)
+            if isinstance(clean.get("rgb", {}).get("controls"), dict):
+                self._data["rgb"]["controls"] = dict(clean["rgb"]["controls"])
             atomic_write_json(SETTINGS_FILE, self._data)
             new = copy.deepcopy(self._data)
         changed = [k for k in new if new.get(k) != old.get(k)]
         for fn in list(self._listeners):
             try:
-                fn(changed)
+                fn(changed, old, new)
             except Exception:  # listener problems must not break saving
                 log.exception("settings listener failed")
         return new

@@ -81,6 +81,27 @@ def main():
         assert all(x["rgb_file"] and x["thermal_temp_file"] and x["env_temperature_c"] for x in r)
         sd = data / "datasets" / s["id"]
         assert (sd / r[0]["thermal_temp_file"]).exists() and (sd / "env.csv").exists()
+        # time is encoded in names, folders and columns
+        import re as _re
+        assert _re.fullmatch(r"rgb/\d{4}-\d\d-\d\d/000001_\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d\.\d{3}\.jpg", r[0]["rgb_file"]), r[0]["rgb_file"]
+        stem = r[0]["rgb_file"].split("/")[-1].rsplit(".", 1)[0]
+        assert r[0]["thermal_temp_file"].split("/")[-1].startswith(stem), (stem, r[0]["thermal_temp_file"])
+        assert float(r[1]["dt_prev_s"]) > 0.3 and r[0]["day_index"] == "1" and r[0]["utc"].endswith("Z") and r[0]["elapsed_s"] != ""
+        assert (sd / "README.txt").exists() and "TIME CONVENTIONS" in (sd / "README.txt").read_text(encoding="utf-8")
+        jpg = (sd / r[0]["rgb_file"]).read_bytes()
+        assert b"Exif" in jpg[:200], "EXIF missing"
+        tl = req("GET", f"/api/sessions/{s['id']}/timeline?bins=50")
+        assert sum(tl["counts"]["rgb"]) == 4 and len(tl["ticks"]) == 4 and tl["env"], tl
+        cut = float(r[1]["unix_ts"]) + 0.01
+        part = req("GET", f"/api/sessions/{s['id']}/captures?start={cut}")
+        assert part["total"] == 2, part["total"]
+        import io as _io, zipfile as _zf
+        z = _zf.ZipFile(_io.BytesIO(req("GET", f"/api/sessions/{s['id']}/download.zip?start={cut}", timeout=30)))
+        names = z.namelist()
+        assert sum(n.endswith(".jpg") for n in names) == 2 and any(n.endswith("EXPORT_RANGE.txt") for n in names), names
+        mf = [n for n in names if n.endswith("manifest.csv")][0]
+        assert len(z.read(mf).decode().strip().splitlines()) == 3
+        print("time features ok:", r[0]["rgb_file"], "| range zip", len(names), "files")
         print("interval ok, skew ms:", [x["rgb_skew_ms"] for x in r], [x["thermal_skew_ms"] for x in r])
 
         # snapshot + retake
@@ -110,11 +131,11 @@ def main():
         wait_status(s["id"], {"completed"}, t=30)
         sd = data / "datasets" / s["id"] / "stream"
         jpgs = list((sd / "rgb").rglob("*.jpg"))
-        chunks = list((sd / "thermal").glob("chunk_*.npz"))
+        chunks = list((sd / "thermal").rglob("chunk_*.npz"))
         assert len(jpgs) >= 10 and chunks, (len(jpgs), chunks)
         assert (sd / "rgb_frames.csv").exists() and (sd / "thermal_frames.csv").exists()
         print("stream ok:", len(jpgs), "rgb frames,", len(chunks), "thermal chunks",
-              [f.name for f in (sd / "thermal").glob("*.mkv")])
+              [f.name for f in (sd / "thermal").rglob("*.mkv")])
 
         # failover: hard kill during an interval session, restart, expect resume
         s = req("POST", "/api/sessions", {"name": "failover", "mode": "interval", "interval_s": 0.5})

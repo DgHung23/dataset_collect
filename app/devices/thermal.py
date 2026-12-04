@@ -2,8 +2,8 @@
 
 USB protocol, factory calibration and Y16 -> °C conversion come from the
 vendored MIT driver in app/vendor/uti120 (github.com/diegosainz/uni-t-thermal-uti120).
-This module only runs the acquisition loop around it (the original loop is a
-PyQt thread) and adds reconnect handling.
+This module runs the acquisition loop around it (the original loop is a PyQt
+thread), adds reconnect handling and the noise filters in thermal_filters.py.
 """
 from __future__ import annotations
 
@@ -15,13 +15,19 @@ import time
 import numpy as np
 
 from .. import config
+from ..util import mkdirs, own, own_tree
 from .base import DeviceError, DeviceWorker
-from ..util import own_tree
 from .rgb import orient
+from .thermal_filters import ThermalFilter, colorize, fpn_from_frames
 
 log = logging.getLogger(__name__)
 
 FRAME_W, FRAME_H, PIX_OFF = 120, 90, 360
+FLATFIELD_FRAMES = 40
+
+
+def _fpn_path(serial: str):
+    return config.CACHE_DIR / f"flatfield_{serial or 'unknown'}.npy"
 
 
 class ThermalWorker(DeviceWorker):
@@ -34,6 +40,11 @@ class ThermalWorker(DeviceWorker):
         self.shutter = None
         self._pending: str | None = None
         self.calibrated = False
+        self.filter = ThermalFilter()
+        self.serial = ""
+        self._ff_frames: list[np.ndarray] | None = None
+        self.flatfield_status = ""
+        self._last_forced_shutter = time.time()
 
     @property
     def fail_limit(self) -> int:  # type: ignore[override]
@@ -41,9 +52,22 @@ class ThermalWorker(DeviceWorker):
 
     # ------------------------------------------------------------ commands
     def request_action(self, action: str) -> None:
-        if action not in ("shutter", "nuc"):
+        if action not in ("shutter", "nuc", "flatfield", "flatfield_clear"):
             raise ValueError(action)
+        if action == "flatfield_clear":
+            p = _fpn_path(self.serial)
+            if p.exists():
+                p.unlink()
+            self.filter.fpn = None
+            self.flatfield_status = "cleared"
+            return
         self._pending = action
+
+    def status(self) -> dict:
+        d = super().status()
+        d["flatfield"] = {"active": self.filter.fpn is not None, "status": self.flatfield_status,
+                          "collecting": self._ff_frames is not None}
+        return d
 
     # ------------------------------------------------------------------ io
     def open(self) -> None:
@@ -69,6 +93,7 @@ class ThermalWorker(DeviceWorker):
             self.proc.set_calibration(pts)
 
         serial = info.get("serial", "")
+        self.serial = serial
         pkgs = load_calibration_cache(serial)
         if not pkgs:
             log.info("[thermal] downloading factory calibration (serial=%s)", serial)
@@ -105,6 +130,7 @@ class ThermalWorker(DeviceWorker):
         for _ in range(5):
             self.cam.request_frame()
 
+        self.filter.load_fpn(_fpn_path(serial))
         self.info = {k: str(v) for k, v in info.items()}
         self.info["calibrated"] = self.calibrated
         self.info["resolution"] = f"{FRAME_W}x{FRAME_H}"
@@ -118,6 +144,8 @@ class ThermalWorker(DeviceWorker):
         time.sleep(0.3)
         for _ in range(3):
             self.cam.request_frame()
+        self.filter.reset()
+        self._last_forced_shutter = time.time()
 
     def _do_nuc(self) -> None:
         self.cam.trigger_shutter()
@@ -135,6 +163,10 @@ class ThermalWorker(DeviceWorker):
         if act == "nuc":
             self._do_nuc()
             return None
+        if act == "flatfield":
+            self._dark_capture()             # fresh offset first, then collect
+            self._ff_frames = []
+            self.flatfield_status = "collecting"
 
         raw = self.cam.request_frame()   # USBError propagates -> reconnect
         if raw is None:
@@ -142,14 +174,34 @@ class ThermalWorker(DeviceWorker):
         ts = time.time()
         self.proc.emissivity = float(cfg.get("emissivity", 0.95))
         self.proc.palette_idx = int(cfg.get("palette", 5))
-        color = self.proc.process(raw)
-        if color is None or self.proc._temp_map is None:
+        self.proc.set_tff_param(int(cfg.get("tff_std", 5)))
+        if self.proc.process(raw) is None or self.proc._temp_map is None:
             return None
-        temp = np.asarray(self.proc._temp_map, dtype=np.float32).copy()
+        temp_raw = np.asarray(self.proc._temp_map, dtype=np.float32).copy()
         y16 = np.frombuffer(raw, dtype="<u2")[PIX_OFF:PIX_OFF + FRAME_W * FRAME_H].reshape(FRAME_H, FRAME_W).copy()
 
-        # periodic re-calibration, exactly like the reference viewer
-        if cfg.get("auto_shutter", True):
+        if self._ff_frames is not None:
+            self._ff_frames.append(temp_raw)
+            if len(self._ff_frames) >= FLATFIELD_FRAMES:
+                fpn = fpn_from_frames(self._ff_frames)
+                p = _fpn_path(self.serial)
+                mkdirs(p.parent)
+                np.save(p, fpn)
+                own(p)
+                self.filter.fpn = fpn
+                self.filter.reset()
+                self._ff_frames = None
+                self.flatfield_status = f"captured (FPN std {float(fpn.std()):.3f} °C)"
+                log.info("[thermal] flat-field captured, std=%.3f", float(fpn.std()))
+
+        temp = self.filter.apply(temp_raw, cfg)
+
+        # periodic re-calibration, like the reference viewer, plus an optional fixed interval
+        forced = float(cfg.get("shutter_interval_s", 0) or 0)
+        if forced > 0 and time.time() - self._last_forced_shutter >= forced:
+            self._dark_capture()
+            self.shutter.did_shutter(self.proc.fpa_temp)
+        elif cfg.get("auto_shutter", True):
             action = self.shutter.check(self.proc.fpa_temp, self.proc.frame_counter)
             if action == "nuc":
                 self._do_nuc()
@@ -163,6 +215,7 @@ class ThermalWorker(DeviceWorker):
             time.sleep(0.3)
             self._dark_capture()
 
+        color, lo, hi = colorize(temp, cfg)
         rot, flip = cfg.get("rotate", 0), cfg.get("flip", False)
         if rot or flip:
             color, temp, y16 = orient(color, rot, flip), orient(temp, rot, flip), orient(y16, rot, flip)
@@ -178,6 +231,7 @@ class ThermalWorker(DeviceWorker):
                 "range": "high" if self.proc.active_range == 1 else "low",
                 "frame_counter": int(self.proc.frame_counter),
                 "calibrated": self.calibrated,
+                "color_min_c": round(lo, 2), "color_max_c": round(hi, 2),
             },
         }
 
@@ -187,6 +241,8 @@ class ThermalWorker(DeviceWorker):
                 self.cam.close()
             finally:
                 self.cam = None
+        self.filter.reset()
+        self._ff_frames = None
 
 
 def _stats(temp: np.ndarray) -> dict:
@@ -204,22 +260,37 @@ def _stats(temp: np.ndarray) -> dict:
 class FakeThermalWorker(DeviceWorker):
     name = "thermal"
 
+    def __init__(self) -> None:
+        super().__init__()
+        self.filter = ThermalFilter()
+
     def request_action(self, action: str) -> None:
         log.info("[thermal-sim] %s", action)
+
+    def status(self) -> dict:
+        d = super().status()
+        d["flatfield"] = {"active": False, "status": "simulated", "collecting": False}
+        return d
 
     def open(self) -> None:
         self.info = {"device": "simulated", "resolution": f"{FRAME_W}x{FRAME_H}", "calibrated": False}
         yy, xx = np.mgrid[0:FRAME_H, 0:FRAME_W]
         self._blob = np.exp(-(((xx - 60) / 22.0) ** 2 + ((yy - 45) / 18.0) ** 2))
+        self._stripes = (np.random.randn(1, FRAME_W) * 0.09 + np.random.randn(FRAME_H, 1) * 0.09).astype(np.float32)
 
     def read(self) -> dict | None:
-        import cv2
+        cfg = config.settings.get("thermal")
         time.sleep(0.1)
         t = time.time()
-        temp = (24 + 8 * self._blob + 0.8 * np.sin(t / 5) + np.random.randn(FRAME_H, FRAME_W) * 0.1).astype(np.float32)
-        norm = np.clip((temp - temp.min()) / max(float(np.ptp(temp)), 1e-3) * 255, 0, 255).astype(np.uint8)
-        color = cv2.applyColorMap(norm, cv2.COLORMAP_INFERNO)
+        temp = (24 + 1.5 * self._blob + 0.3 * np.sin(t / 5) + self._stripes
+                + np.random.randn(FRAME_H, FRAME_W) * 0.14).astype(np.float32)
+        temp = self.filter.apply(temp, cfg)
+        color, lo, hi = colorize(temp, cfg)
         y16 = ((temp + 273.15) * 100).astype(np.uint16)
+        rot, flip = cfg.get("rotate", 0), cfg.get("flip", False)
+        if rot or flip:
+            color, temp, y16 = orient(color, rot, flip), orient(temp, rot, flip), orient(y16, rot, flip)
         return {"_ts": t, "color": color, "temp": temp, "y16": y16,
                 "meta": _stats(temp) | {"fpa_c": 30.0, "lens_c": 29.0, "shutter_c": 29.5, "range": "low",
-                                        "frame_counter": 0, "calibrated": False}}
+                                        "frame_counter": 0, "calibrated": False,
+                                        "color_min_c": round(lo, 2), "color_max_c": round(hi, 2)}}

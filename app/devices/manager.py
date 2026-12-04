@@ -59,10 +59,17 @@ class DeviceManager:
         for w in self.workers.values():
             w.stop()
 
-    def _on_settings(self, changed: list[str]) -> None:
-        # hardware parameters changed -> reconnect that device with new values
+    # settings that need the device to be re-opened; everything else applies live
+    REOPEN_KEYS = {"rgb": ("device", "match", "width", "height", "fps", "fourcc"),
+                   "thermal": (),
+                   "env": ("port", "match", "baud", "address")}
+
+    def _on_settings(self, changed: list[str], old: dict, new: dict) -> None:
         for name in changed:
-            if name in self.workers:
+            if name not in self.workers:
+                continue
+            keys = self.REOPEN_KEYS.get(name, ())
+            if any(old[name].get(k) != new[name].get(k) for k in keys):
                 self.workers[name].request_restart("settings changed")
 
     def status(self) -> dict:
@@ -98,7 +105,7 @@ class DeviceManager:
 
     @staticmethod
     def _thermal_view(d: dict) -> np.ndarray:
-        color, temp, meta = d["color"], d["temp"], d["meta"]
+        color, temp = d["color"], d["temp"]
         scale = 5
         img = cv2.resize(color, (color.shape[1] * scale, color.shape[0] * scale), interpolation=cv2.INTER_CUBIC)
         h, w = temp.shape
