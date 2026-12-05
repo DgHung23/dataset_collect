@@ -4,11 +4,13 @@ A session is one folder under DATASET_DIR:
 
     <id>/
       session.json          config + live state (atomic writes)
-      manifest.csv          one row per synchronized capture (snapshot/interval/burst)
+      timestamp.csv         one row per capture: unified time + path of the rgb / thermal / env data
+      manifest.csv          one row per synchronized capture (snapshot/interval/burst), all details
       env.csv               continuous temperature / humidity log for the whole session
       events.log            human readable log: start, pauses, device problems, resumes
-      rgb/                  000001.jpg ...
-      thermal/              000001_temp.npy (float32 °C), 000001_raw.npy (uint16 Y16), 000001_color.png
+      rgb/<day>/            <stem>.jpg            stem = <index>_<YYYY-mm-dd_HH-MM-SS.mmm> (unified time)
+      thermal/<day>/        <stem>_temp.npy (float32 °C), <stem>_raw.npy (uint16 Y16), <stem>_color.png
+      env/<day>/            <stem>.json           temperature / humidity reading of that capture
       stream/               (stream mode) rgb frames / video segments, thermal chunks, index CSVs
 
 Modes
@@ -29,6 +31,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import logging
 import os
 import re
@@ -52,6 +55,9 @@ from .util import (atomic_write_bytes, atomic_write_json, disk_free_gb, mkdirs, 
 log = logging.getLogger(__name__)
 
 SOURCES = ("rgb", "thermal", "env")
+# grab order of one capture: RGB and env first, at the capture's unified time; thermal last
+# because it may have to wait for a shutter calibration to finish
+GRAB_ORDER = ("rgb", "env", "thermal")
 MODES = ("snapshot", "interval", "burst", "stream")
 ACTIVE = ("scheduled", "running", "waiting", "paused")
 RESUMABLE = ("scheduled", "running", "waiting")
@@ -65,9 +71,15 @@ MANIFEST_COLS = [
     "thermal_min_c", "thermal_max_c", "thermal_mean_c", "thermal_center_c", "thermal_fpa_c",
     "thermal_roi_mean_c", "thermal_roi_min_c", "thermal_roi_max_c", "thermal_probes_c",
     "thermal_ambient_c", "thermal_emissivity", "thermal_since_cal_s", "thermal_note",
-    "env_ts", "env_temperature_c", "env_humidity_pct",
+    "env_file", "env_ts", "env_temperature_c", "env_humidity_pct",
     "missing",
 ]
+# timestamp.csv: the one table that ties the three data sources of a capture to a single time.
+# timestamp / unix_ts = the unified capture time (also in every file name); *_offset_s = when that
+# source's data was really taken relative to it (thermal is > 0 when it waited for a calibration)
+TS_COLS = ["index", "timestamp", "unix_ts", "rgb", "thermal", "env",
+           "rgb_offset_s", "thermal_offset_s", "env_offset_s", "missing", "note"]
+THERMAL_PRIMARY = ("thermal_temp_file", "thermal_tiff_file", "thermal_csv_file", "thermal_raw_file", "thermal_color_file")
 ENV_COLS = ["timestamp", "unix_ts", "utc", "date", "time", "hour_of_day", "elapsed_s", "day_index",
             "temperature_c", "humidity_pct"]
 STREAM_COLS = ["frame", "timestamp", "unix_ts", "utc", "time", "hour_of_day", "elapsed_s", "file", "frame_in_file"]
@@ -195,6 +207,8 @@ class Session:
         self._notes: dict[str, str] = {}
         self._prev_cap_ts = parse_iso(state.get("last_capture_at"))
         self._recorders: dict[str, "_StreamWriter"] = {}
+        # stream mode: newest written frame of each source -> (ts, "file#position"), for timestamp.csv
+        self._stream_ref: dict[str, tuple[float, str]] = {}
 
     # ----------------------------------------------------------- persistence
     def to_json(self) -> dict:
@@ -235,7 +249,7 @@ class Session:
                             pass
             except OSError:
                 pass
-        for sub in ("rgb", "thermal"):
+        for sub in ("rgb", "thermal", "env"):
             for _root, _dirs, files in os.walk(self.path / sub):
                 for fn in files:
                     m = re.match(r"(\d+)", fn)
@@ -317,13 +331,14 @@ class Session:
             last = rows[-1]
             idx = int(last["index"])
             for col in ("rgb_file", "thermal_temp_file", "thermal_raw_file", "thermal_color_file",
-                        "thermal_tiff_file", "thermal_csv_file"):
+                        "thermal_tiff_file", "thermal_csv_file", "env_file"):
                 if last.get(col):
                     try:
                         (self.path / last[col]).unlink()
                     except OSError:
                         pass
             self._write_manifest(rows[:-1])
+            self._drop_csv_rows(self.path / "timestamp.csv", lambda r: r.get("index") == str(idx))
             self._next_index = idx
             try:
                 self._prev_cap_ts = float(rows[-2]["unix_ts"]) if len(rows) > 1 else None
@@ -550,13 +565,16 @@ class Session:
             self.event("shutter before capture timed out", "warning")
 
     def _capture_set(self, trigger: str, burst: tuple[int, int] | None = None) -> None:
-        srcs = [s for s in SOURCES if self.cfg["sources"].get(s)]
+        srcs = [s for s in GRAB_ORDER if self.cfg["sources"].get(s)]
         retries = max(0, int(self.cfg.get("retries", 3)))
         got: dict[str, Any] = {}
         self._notes = {}
         if "thermal" in srcs and self.cfg.get("thermal_shutter_before") and (not burst or burst[1] == 1):
             self._shutter_before()
-        t_req = time.time()
+        # the capture's unified time: RGB + env are taken right now, thermal may come a few seconds
+        # later (shutter calibration) but keeps this time in its file name and in timestamp.csv
+        t_cap = time.time()
+        t_req = t_cap
         for attempt in range(retries + 1):
             for src in srcs:
                 if src not in got:
@@ -585,7 +603,7 @@ class Session:
         with self._lock:
             idx = self._next_index
             self._next_index += 1
-        row = self._write_capture(idx, got, t_req, trigger, burst, missing)
+        row = self._write_capture(idx, got, t_cap, trigger, burst, missing)
         with self._lock:
             self.state["captures"] = int(self.state.get("captures", 0)) + 1
             self.state["last_capture_at"] = row["timestamp"]
@@ -596,8 +614,8 @@ class Session:
 
     def _write_capture(self, idx: int, got: dict, t_req: float, trigger: str,
                        burst: tuple[int, int] | None, missing: list[str]) -> dict:
-        # every file of one capture shares the stem "<index>_<YYYY-mm-dd_HH-MM-SS.mmm>" and sits
-        # in a per-day folder, so names alone sort and group the data in time
+        # every file of one capture shares the stem "<index>_<YYYY-mm-dd_HH-MM-SS.mmm>" (the unified
+        # capture time t_req) and sits in a per-day folder, so names alone sort and group the data in time
         day = day_folder(t_req)
         stem = f"{idx:06d}_{file_stamp(t_req)}"
         label = self.cfg.get("label", "")
@@ -663,9 +681,12 @@ class Session:
             row["thermal_note"] = self._notes["thermal"]
         if "env" in got:
             s = got["env"]
-            row.update(env_ts=now_iso(s.ts), env_temperature_c=_fmt(s.data.get("temperature_c")),
+            rel = f"env/{day}/{stem}.json"
+            atomic_write_bytes(self.path / rel, json.dumps(env_record(idx, t_req, s), indent=1).encode(), fsync=False)
+            row.update(env_file=rel, env_ts=now_iso(s.ts), env_temperature_c=_fmt(s.data.get("temperature_c")),
                        env_humidity_pct=_fmt(s.data.get("humidity_pct")))
         self._append_csv(self.path / "manifest.csv", MANIFEST_COLS, row)
+        self._append_csv(self.path / "timestamp.csv", TS_COLS, timestamp_row(row, got, t_req))
         return row
 
     def _track_missing(self, src: str, missing: bool) -> None:
@@ -729,6 +750,8 @@ class Session:
         w = self.dev["env"]
         seq = 0
         last_write = 0.0
+        env_csv = self.path / "env.csv"
+        n_rows = _count_rows(env_csv)
         while not self._stop_req.is_set():
             s = w.wait_new(seq, timeout=1.0)
             if s is None:
@@ -742,7 +765,9 @@ class Session:
             last_write = s.ts
             row = self.time_cols(s.ts)
             row.update(temperature_c=_fmt(s.data.get("temperature_c")), humidity_pct=_fmt(s.data.get("humidity_pct")))
-            self._append_csv(self.path / "env.csv", ENV_COLS, row)
+            self._append_csv(env_csv, ENV_COLS, row)
+            n_rows += 1
+            self._stream_ref["env"] = (s.ts, f"env.csv#{n_rows}")   # data row number (header = row 0)
 
     # ------------------------------------------------------------------ csv
     def _append_csv(self, path: Path, cols: list[str], row: dict) -> None:
@@ -762,6 +787,20 @@ class Session:
                 os.fsync(f.fileno())
             if new:
                 own(path)
+
+    def _drop_csv_rows(self, path: Path, drop) -> None:
+        """Rewrite a small CSV without the rows where drop(row) is true (retake)."""
+        if not path.exists():
+            return
+        with open(path, newline="", encoding="utf-8") as f:
+            rd = csv.DictReader(f)
+            cols, rows = rd.fieldnames or TS_COLS, [r for r in rd if not drop(r)]
+        buf = io.StringIO()
+        w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore", lineterminator="\r\n")
+        w.writeheader()
+        w.writerows(rows)
+        self._csv_headers.pop(path, None)
+        atomic_write_bytes(path, buf.getvalue().encode("utf-8"))
 
     def _read_manifest(self) -> list[dict]:
         p = self.path / "manifest.csv"
@@ -802,6 +841,9 @@ class _StreamWriter:
       stream/thermal/<day>/chunk_<n>_<stamp>.npz           ts[], temp[N,H,W] °C, raw[N,H,W] Y16
       stream/thermal/<day>/seg_<n>_<stamp>_thermal_color.mkv
       stream/<src>_frames.csv                              one row per frame with its exact time
+      timestamp.csv                                        one row per frame of the primary source (rgb, else
+                                                           thermal): "file#position" of the rgb frame, of the
+                                                           newest thermal frame and of the env.csv row
     """
 
     def __init__(self, sess: Session, src: str) -> None:
@@ -823,6 +865,9 @@ class _StreamWriter:
         self._chunk_start = 0.0
         self._logs: dict[str, _CsvLog] = {}
         self._prev_ts: float | None = None
+        self._chunk_rel = ""
+        # the primary source drives timestamp.csv (one row per frame); the others are referenced
+        self.primary = src == "rgb" or not self.cfg["sources"].get("rgb")
 
     def start(self) -> None:
         self._t.start()
@@ -875,7 +920,7 @@ class _StreamWriter:
     def _write_rgb(self, smp) -> None:
         img = smp.data["image"]
         if self.cfg["stream_rgb_format"] == "video":
-            self._video_frame(img, smp.ts, "rgb", self.frames)
+            self._frame_done(smp.ts, self._video_frame(img, smp.ts, "rgb", self.frames))
             return
         hour = time.strftime("%H", time.localtime(smp.ts))
         rel = f"stream/rgb/{day_folder(smp.ts)}/{hour}/{self.frames:07d}_{file_stamp(smp.ts)}.jpg"
@@ -883,8 +928,41 @@ class _StreamWriter:
         if ok:
             atomic_write_bytes(self.s.path / rel, jpeg_add_exif(buf.tobytes(), smp.ts), fsync=False)
             self._index_row("rgb_frames.csv", smp.ts, rel, "", self.frames)
+            self._frame_done(smp.ts, rel)
 
-    def _video_frame(self, img: np.ndarray, ts: float, kind: str, frame_no: int) -> None:
+    def _frame_done(self, ts: float, ref: str) -> None:
+        self.s._stream_ref[self.src] = (ts, ref)
+        if self.primary:
+            self._timestamp_row(ts)
+
+    def _timestamp_row(self, ts: float) -> None:
+        """Pair this frame with the newest frame of the other camera and the newest env reading."""
+        s, cfg = self.s, self.cfg
+        row: dict[str, Any] = {c: "" for c in TS_COLS}
+        row.update(index=self.frames, timestamp=now_iso(ts), unix_ts=f"{ts:.3f}")
+        missing, notes = [], []
+        for src in ("rgb", "thermal"):
+            if not cfg["sources"].get(src):
+                continue
+            ref = s._stream_ref.get(src)
+            tol = 0.001 if src == self.src else max(1.0, 2.5 / float(cfg["stream_fps"].get(src) or 1))
+            if ref and abs(ref[0] - ts) <= tol:
+                row[src], row[f"{src}_offset_s"] = ref[1], _off(ref[0], ts)
+            else:
+                missing.append(src)
+                if src == "thermal" and getattr(s.dev["thermal"], "calibrating", False):
+                    notes.append("thermal calibrating")
+        if cfg["sources"].get("env"):
+            e = s._stream_ref.get("env")
+            poll = float(config.settings.get("env").get("poll_interval_s", 2))
+            if e and abs(ts - e[0]) <= max(10.0, 3 * poll):
+                row["env"], row["env_offset_s"] = e[1], _off(e[0], ts)
+            else:
+                missing.append("env")
+        row["missing"], row["note"] = ";".join(missing), "; ".join(notes)
+        self._log("timestamp.csv", s.path / "timestamp.csv", TS_COLS).write(row)
+
+    def _video_frame(self, img: np.ndarray, ts: float, kind: str, frame_no: int) -> str:
         day = day_folder(ts)
         if self._video is not None and (time.time() - self._seg_start >= float(self.cfg["segment_s"])
                                         or day != self._seg_day):
@@ -902,7 +980,9 @@ class _StreamWriter:
         self._video.write(img)
         csv_name = "rgb_frames.csv" if self.src == "rgb" else "thermal_color_video.csv"
         self._index_row(csv_name, ts, self._video_rel, str(self._seg_frame), frame_no)
+        ref = f"{self._video_rel}#{self._seg_frame}"
         self._seg_frame += 1
+        return ref
 
     def _close_segment(self) -> None:
         if self._video is not None:
@@ -917,10 +997,14 @@ class _StreamWriter:
             self._flush_chunk()          # chunks never cross midnight
         if not self._chunk:
             self._chunk_start = time.time()
+            self._chunk_no += 1
+            self._chunk_rel = (f"stream/thermal/{day_folder(smp.ts)}/"
+                               f"chunk_{self._chunk_no:06d}_{file_stamp(smp.ts)}.npz")
         self._chunk.append((smp.ts, smp.data["temp"], smp.data["y16"], self.frames))
         if self.cfg.get("stream_thermal_color_video", True):
             color = cv2.resize(smp.data["color"], None, fx=4, fy=4, interpolation=cv2.INTER_NEAREST)
             self._video_frame(color, smp.ts, "thermal_color", self.frames)
+        self._frame_done(smp.ts, f"{self._chunk_rel}#{len(self._chunk) - 1}")
         if time.time() - self._chunk_start >= 10 or len(self._chunk) >= 300:
             self._flush_chunk()
 
@@ -928,9 +1012,7 @@ class _StreamWriter:
         if not self._chunk:
             return
         chunk, self._chunk = self._chunk, []
-        self._chunk_no += 1
-        t_first = chunk[0][0]
-        rel = f"stream/thermal/{day_folder(t_first)}/chunk_{self._chunk_no:06d}_{file_stamp(t_first)}.npz"
+        rel = self._chunk_rel
         buf = io.BytesIO()
         np.savez_compressed(buf, ts=np.array([c[0] for c in chunk], np.float64),
                             frame=np.array([c[3] for c in chunk], np.int64),
@@ -940,13 +1022,25 @@ class _StreamWriter:
         for i, c in enumerate(chunk):
             self._index_row("thermal_frames.csv", c[0], rel, str(i), c[3])
 
-    def _index_row(self, name: str, ts: float, file: str, pos: str, frame_no: int) -> None:
+    def _log(self, name: str, path: Path, cols: list[str]) -> "_CsvLog":
         lg = self._logs.get(name)
         if lg is None:
-            lg = self._logs[name] = _CsvLog(self.s.path / "stream" / name, STREAM_COLS)
+            lg = self._logs[name] = _CsvLog(path, cols)
+        return lg
+
+    def _index_row(self, name: str, ts: float, file: str, pos: str, frame_no: int) -> None:
         row = self.s.time_cols(ts)
         row.update(frame=frame_no, file=file, frame_in_file=pos)
-        lg.write(row)
+        self._log(name, self.s.path / "stream" / name, STREAM_COLS).write(row)
+
+
+def _count_rows(path: Path) -> int:
+    """Data rows of a CSV (header excluded)."""
+    try:
+        with open(path, newline="", encoding="utf-8") as f:
+            return max(0, sum(1 for _ in csv.reader(f)) - 1)
+    except OSError:
+        return 0
 
 
 def _max_num(root: Path, pattern: str) -> int:
@@ -1005,6 +1099,75 @@ def _npy_bytes(arr: np.ndarray) -> bytes:
 
 def _fmt(v) -> str:
     return "" if v is None else f"{v:.1f}"
+
+
+def _off(ts: float | None, t0: float) -> str:
+    return "" if ts is None else f"{ts - t0:.3f}"
+
+
+def env_record(idx: int, t_cap: float, s) -> dict:
+    """Per-capture env file: the reading used for this capture and how old it was."""
+    return {"index": idx, "timestamp": now_iso(t_cap), "unix_ts": round(t_cap, 3),
+            "temperature_c": s.data.get("temperature_c"), "humidity_pct": s.data.get("humidity_pct"),
+            "sensor": "TH10S", "sensor_timestamp": now_iso(s.ts), "sensor_unix_ts": round(s.ts, 3),
+            "offset_s": round(s.ts - t_cap, 3)}
+
+
+def thermal_primary(row: dict) -> str:
+    """The thermal file timestamp.csv points to: °C data first, the color image last."""
+    return next((row[c] for c in THERMAL_PRIMARY if row.get(c)), "")
+
+
+def timestamp_row(row: dict, got: dict, t_cap: float) -> dict:
+    g = lambda k: got[k].ts if k in got else None  # noqa: E731
+    return {"index": row["index"], "timestamp": row["timestamp"], "unix_ts": row["unix_ts"],
+            "rgb": row.get("rgb_file", ""), "thermal": thermal_primary(row), "env": row.get("env_file", ""),
+            "rgb_offset_s": _off(g("rgb"), t_cap), "thermal_offset_s": _off(g("thermal"), t_cap),
+            "env_offset_s": _off(g("env"), t_cap), "missing": row.get("missing", ""),
+            "note": row.get("thermal_note", "")}
+
+
+def backfill_timestamps(sess: "Session") -> int:
+    """Sessions recorded before timestamp.csv existed: build it (and the env files) from manifest.csv."""
+    p = sess.path
+    if sess.cfg["mode"] == "stream" or (p / "timestamp.csv").exists() or not (p / "manifest.csv").exists():
+        return 0
+    with open(p / "manifest.csv", newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    out = []
+    for r in rows:
+        try:
+            t = float(r["unix_ts"])
+        except (KeyError, ValueError):
+            continue
+        env = ""
+        if r.get("env_ts"):
+            env = f"env/{day_folder(t)}/{int(r['index']):06d}_{file_stamp(t)}.json"
+            if not (p / env).exists():
+                et = parse_iso(r["env_ts"]) or t
+                rec = {"index": int(r["index"]), "timestamp": r["timestamp"], "unix_ts": round(t, 3),
+                       "temperature_c": _float(r.get("env_temperature_c")), "humidity_pct": _float(r.get("env_humidity_pct")),
+                       "sensor": "TH10S", "sensor_timestamp": r["env_ts"], "sensor_unix_ts": round(et, 3),
+                       "offset_s": round(et - t, 3)}
+                atomic_write_bytes(p / env, json.dumps(rec, indent=1).encode(), fsync=False)
+        offs = {k: _off(parse_iso(r.get(f"{k}_ts")), t) if r.get(f"{k}_ts") else "" for k in SOURCES}
+        out.append({"index": r["index"], "timestamp": r["timestamp"], "unix_ts": r["unix_ts"],
+                    "rgb": r.get("rgb_file", ""), "thermal": thermal_primary(r), "env": env,
+                    "rgb_offset_s": offs["rgb"], "thermal_offset_s": offs["thermal"], "env_offset_s": offs["env"],
+                    "missing": r.get("missing", ""), "note": r.get("thermal_note", "")})
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=TS_COLS, extrasaction="ignore", lineterminator="\r\n")
+    w.writeheader()
+    w.writerows(out)
+    atomic_write_bytes(p / "timestamp.csv", buf.getvalue().encode("utf-8"))
+    return len(out)
+
+
+def _float(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
 
 
 def thermal_png_image(d: dict, ts: float, ts_cfg: dict) -> np.ndarray:
@@ -1082,15 +1245,27 @@ def write_readme(s: "Session") -> None:
         "  day_index   = calendar day of the session, 1 = day of t0 (useful for multi-day ripening runs)",
         "  hour_of_day = local clock hour as a decimal (17.5 = 17:30), for daily cycles",
         "  dt_prev_s   = seconds since the previous capture (gaps show device/service outages)",
-        "  File names start with the capture index and the local time of the capture request:",
+        "  UNIFIED CAPTURE TIME: each capture has one time = the moment the RGB image and the",
+        "  temperature/humidity reading are taken. The thermal image is taken right after, or - if the",
+        "  camera is in a shutter calibration (image frozen ~3 s) - as soon as it is over, but it keeps",
+        "  the capture's time. File names start with the capture index and this time:",
         "      <index>_<YYYY-mm-dd>_<HH-MM-SS.mmm>  and are grouped in per-day folders.",
-        "  All files of one capture share that stem; per-source exact times and their skew",
-        "  against the request (ms) are in manifest.csv (rgb_ts / thermal_ts / env_ts).",
+        "  All files of one capture share that stem.",
+        "  timestamp.csv  = the table to use: index, timestamp, unix_ts, then the path of the rgb,",
+        "                  thermal and env data of that capture (relative to this folder), and",
+        "                  rgb_offset_s / thermal_offset_s / env_offset_s = when each source's data was",
+        "                  really taken minus the unified time (thermal > 0 after waiting for a calibration),",
+        "                  missing = sources without data, note = why (calibration wait / skip).",
+        "                  Stream mode: one row per frame of the primary camera; references are",
+        "                  'file#n' = frame n (0-based) inside a video segment / .npz chunk, and",
+        "                  'env.csv#n' = data row n (1-based) of env.csv.",
+        "  Per-source exact times and their skew in ms are also in manifest.csv (rgb_ts / thermal_ts / env_ts).",
         "  JPEG files carry EXIF DateTimeOriginal + SubSecTimeOriginal + OffsetTimeOriginal,",
         "  PNG files a 'Creation Time' text chunk.",
         "",
         "FILES",
-        "  manifest.csv   one row per synchronized capture (snapshot / interval / burst modes)",
+        "  timestamp.csv  unified time + rgb / thermal / env path of every capture (see above)",
+        "  manifest.csv   one row per synchronized capture (snapshot / interval / burst modes), all details",
         "  env.csv        temperature (°C) / humidity (%RH) log of the TH10S for the whole session",
         "  events.log     start / stop / pause / device problems / automatic resumes",
         "  session.json   full configuration, device settings at start, counters",
@@ -1100,6 +1275,7 @@ def write_readme(s: "Session") -> None:
         "  thermal/<day>/<stem>_color.png           false-color image (color range in the PNG text chunk)",
         "  thermal/<day>/<stem>_temp.tif            (optional) float32 °C radiometric TIFF, metadata in ImageDescription",
         "  thermal/<day>/<stem>_temp.csv            (optional) °C matrix as CSV",
+        "  env/<day>/<stem>.json                    temperature_c / humidity_pct of the capture + sensor time",
         "  stream/...                               stream mode, see stream/*_frames.csv (one row per frame)",
         "",
         "THERMAL PROCESSING (at session start)",
@@ -1117,8 +1293,9 @@ def write_readme(s: "Session") -> None:
         "",
         "Python example:",
         "  import pandas as pd, numpy as np",
-        "  m = pd.read_csv('manifest.csv', parse_dates=['timestamp'])",
-        "  t = np.load(m.thermal_temp_file[0])   # 2-D array in °C",
+        "  t = pd.read_csv('timestamp.csv', parse_dates=['timestamp'])",
+        "  temp = np.load(t.thermal[0])            # 2-D array in °C (when .npy is saved)",
+        "  env = pd.read_json(t.env[0], typ='series')",
     ]
     text = "\n".join(lines) + "\n"
     atomic_write_bytes(s.path / "README.txt", text.encode("utf-8"))
@@ -1150,6 +1327,12 @@ class Recorder:
                 continue
             s = Session(p.name, p, cfg, data.get("state", {}), self.dev, self)
             self.sessions[s.id] = s
+            try:
+                n = backfill_timestamps(s)
+                if n:
+                    log.info("session %s: timestamp.csv built from manifest (%d rows)", s.id, n)
+            except Exception:  # an old, odd manifest must not stop the service
+                log.exception("timestamp.csv backfill failed for %s", s.id)
             if s.state.get("status") in RESUMABLE:
                 last = s.state.get("last_capture_at") or s.state.get("started_at")
                 s.event(f"service restarted - resuming session (last activity {last})", "warning")

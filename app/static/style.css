@@ -243,3 +243,17 @@ body.cfg-open .side { grid-column: 1 / -1; display: grid !important; grid-templa
   body.cfg-open main { margin-right: 0; padding-bottom: 54vh; }
   body.cfg-open .console, body.cfg-open .side { grid-template-columns: 1fr; }
 }
+
+/* ---- Google Drive sync ---- */
+.chip.clickable { cursor: pointer; } .chip.clickable:hover { border-color: var(--info); }
+.sync-box { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+.sync-state { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sync-bar { height: 6px; background: var(--card2); border-radius: 99px; overflow: hidden; }
+.sync-bar i { display: block; height: 100%; background: var(--ok); transition: width .5s; }
+.sync-auth { margin-top: 10px; font-size: 13px; }
+.sync-auth summary { cursor: pointer; color: var(--info); }
+.sync-auth ol { margin: 8px 0; padding-left: 20px; line-height: 1.6; }
+.sync-auth code { background: var(--card2); padding: 1px 5px; border-radius: 4px; }
+.sync-auth textarea { width: 100%; box-sizing: border-box; font-family: ui-monospace, monospace; font-size: 12px;
+  background: var(--card2); color: inherit; border: 1px solid var(--line); border-radius: 6px; padding: 6px; }
+.sync-auth .row2 { display: flex; gap: 6px; margin-top: 6px; } .sync-auth .row2 input { flex: 1; min-width: 0; }

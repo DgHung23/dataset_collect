@@ -10,6 +10,14 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends libusb-1.0-0 v4l-utils curl \
  && rm -rf /var/lib/apt/lists/*
 
+# rclone: Google Drive upload of the datasets (app/sync.py); pinned release, checksum verified
+ARG RCLONE_VERSION=v1.76.0
+RUN set -eux; arch="$(dpkg --print-architecture)"; f="rclone-${RCLONE_VERSION}-linux-${arch}.zip"; \
+    cd /tmp; curl -fsSLO "https://downloads.rclone.org/${RCLONE_VERSION}/${f}"; \
+    curl -fsSL "https://downloads.rclone.org/${RCLONE_VERSION}/SHA256SUMS" | grep " ${f}\$" | sha256sum -c -; \
+    python -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall('/tmp/rc')" "$f"; \
+    install -m 755 /tmp/rc/*/rclone /usr/local/bin/rclone; rm -rf /tmp/rc "/tmp/$f"; rclone version
+
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt

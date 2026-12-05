@@ -86,14 +86,16 @@ class Notifier:
         log.log(logging.WARNING if level in ("warning", "error") else logging.INFO, "notify[%s] %s (%s)", level, subject, status)
         return entry
 
-    def _send(self, subject: str, body: str, level: str) -> None:
+    def _send(self, subject: str, body: str, level: str, event_time: str | None = None) -> None:
         n = config.settings.get("notify")
         msg = EmailMessage()
         tag = {"error": "ERROR", "warning": "WARN"}.get(level, "INFO")
         msg["Subject"] = f"[{config.INSTANCE_NAME}][{tag}] {subject}"
         msg["From"] = n["smtp_user"]
         msg["To"] = ", ".join(n["recipients"])
-        msg.set_content(f"{body}\n\n--\nHost: {socket.gethostname()}\nTime: {now_iso()}\n")
+        when = (f"Event time: {event_time} (sent late at {now_iso()}: the server had no internet)"
+                if event_time else f"Time: {now_iso()}")
+        msg.set_content(f"{body}\n\n--\nHost: {socket.gethostname()}\n{when}\n")
         with smtplib.SMTP(n.get("smtp_host", "smtp.gmail.com"), int(n.get("smtp_port", 587)), timeout=20) as s:
             s.ehlo()
             s.starttls()
@@ -102,21 +104,36 @@ class Notifier:
             s.send_message(msg)
 
     def _run(self) -> None:
+        """Send queued mails in order. Without internet (e.g. at night) they wait and are sent as
+        soon as Gmail is reachable again (retry 5 s, 15 s, 45 s ... then every 10 min, up to 24 h)."""
+        waiting: list[dict] = []
         while True:
-            subject, body, level, entry = self._q.get()
-            delay = 5.0
-            for attempt in range(4):  # retry: network to Gmail may be briefly down too
+            timeout = None if not waiting else max(0.5, waiting[0]["next"] - time.time())
+            try:
+                subject, body, level, entry = self._q.get(timeout=timeout)
+                waiting.append({"subject": subject, "body": body, "level": level, "entry": entry,
+                                "queued": time.time(), "next": 0.0, "tries": 0})
+            except queue.Empty:
+                pass
+            while waiting and waiting[0]["next"] <= time.time():
+                m = waiting[0]
                 try:
-                    self._send(subject, body, level)
-                    entry["status"] = "sent"
+                    late = time.time() - m["queued"] > 120
+                    self._send(m["subject"], m["body"], m["level"], m["entry"]["time"] if late else None)
+                    m["entry"]["status"] = "sent" + (" (delayed: no network)" if late else "")
+                    waiting.pop(0)
+                except Exception as e:  # network / SMTP down: keep the mail, try again later
+                    m["tries"] += 1
+                    if time.time() - m["queued"] > 24 * 3600:
+                        m["entry"]["status"] = f"failed after 24 h: {e}"
+                        waiting.pop(0)
+                        continue
+                    delay = min(600.0, 5.0 * 3 ** (m["tries"] - 1))
+                    for w in waiting:            # keep the order: everything waits for the first one
+                        w["next"] = time.time() + delay
+                    m["entry"]["status"] = f"waiting for network (try {m['tries']}): {e}"
+                    log.warning("mail send failed (%s), %d mail(s) waiting, retry in %.0fs", e, len(waiting), delay)
                     break
-                except Exception as e:  # keep retrying any SMTP / network error
-                    entry["status"] = f"retrying ({attempt + 1}): {e}"
-                    log.warning("mail send failed (%s), retry in %.0fs", e, delay)
-                    time.sleep(delay)
-                    delay *= 3
-            else:
-                entry["status"] = "failed"
 
 
 notifier = Notifier()

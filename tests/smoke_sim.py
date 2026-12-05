@@ -18,6 +18,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PORT = int(os.environ.get("TEST_PORT", "8765"))
+NET_PORT = PORT + 1          # "internet": the sync worker sees the network up while this port listens
 BASE = f"http://127.0.0.1:{PORT}"
 
 
@@ -30,7 +31,9 @@ def req(method, path, body=None, timeout=15):
 
 
 def start(data_dir):
-    env = dict(os.environ, SIMULATE="1", DATA_DIR=str(data_dir), PYTHONPATH=str(ROOT))
+    env = dict(os.environ, SIMULATE="1", DATA_DIR=str(data_dir), PYTHONPATH=str(ROOT),
+               DRIVE_REMOTE=str(Path(data_dir) / "fake_drive"), SYNC_CHECK_HOST=f"127.0.0.1:{NET_PORT}",
+               SYNC_POLL_S="1", RCLONE_BIN=f"{sys.executable} {ROOT / 'tests' / 'fake_rclone.py'}")
     p = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:app", "--port", str(PORT), "--log-level", "warning"],
                          cwd=ROOT, env=env)
     for _ in range(60):
@@ -51,6 +54,24 @@ def rows(data_dir, sid):
         return []
     with open(p, newline="", encoding="utf-8") as f:
         return list(csv.DictReader(f))
+
+
+def ts_rows(data_dir, sid):
+    p = Path(data_dir) / "datasets" / sid / "timestamp.csv"
+    if not p.exists():
+        return []
+    with open(p, newline="", encoding="utf-8") as f:
+        return list(csv.DictReader(f))
+
+
+def wait_for(fn, t=15, what="condition"):
+    end = time.time() + t
+    while time.time() < end:
+        v = fn()
+        if v:
+            return v
+        time.sleep(0.3)
+    raise AssertionError(f"timeout waiting for {what}")
 
 
 def wait_status(sid, want, t=20):
@@ -101,6 +122,19 @@ def main():
         assert sum(n.endswith(".jpg") for n in names) == 2 and any(n.endswith("EXPORT_RANGE.txt") for n in names), names
         mf = [n for n in names if n.endswith("manifest.csv")][0]
         assert len(z.read(mf).decode().strip().splitlines()) == 3
+        assert any(n.endswith("timestamp.csv") for n in names), names
+        t = ts_rows(data, s["id"])
+        assert [x["index"] for x in t] == ["1", "2", "3", "4"], t
+        for x, m in zip(t, r):
+            assert x["timestamp"] == m["timestamp"] and x["unix_ts"] == m["unix_ts"]
+            assert x["rgb"] == m["rgb_file"] and x["thermal"] == m["thermal_temp_file"] and x["env"] == m["env_file"]
+            stem = x["rgb"].split("/")[-1].rsplit(".", 1)[0]
+            assert x["thermal"].split("/")[-1].startswith(stem) and x["env"] == f"env/{x['rgb'].split('/')[1]}/{stem}.json", x
+            assert all((sd / x[k]).exists() for k in ("rgb", "thermal", "env")), x
+            assert abs(float(x["rgb_offset_s"])) < 1 and x["thermal_offset_s"] != "" and x["env_offset_s"] != "", x
+        e = json.loads((sd / t[0]["env"]).read_text())
+        assert e["temperature_c"] is not None and e["timestamp"] == t[0]["timestamp"], e
+        print("timestamp.csv ok:", t[0])
         print("time features ok:", r[0]["rgb_file"], "| range zip", len(names), "files")
         print("interval ok, skew ms:", [x["rgb_skew_ms"] for x in r], [x["thermal_skew_ms"] for x in r])
 
@@ -114,6 +148,8 @@ def main():
         r = rows(data, s["id"])
         assert [int(x["index"]) for x in r] == [1, 2, 3], r
         assert r[-1]["trigger"] == "retake"
+        t = ts_rows(data, s["id"])
+        assert [x["index"] for x in t] == ["1", "2", "3"] and t[-1]["unix_ts"] == r[-1]["unix_ts"], t
         req("POST", f"/api/sessions/{s['id']}/stop")
         print("snapshot/retake ok")
 
@@ -179,6 +215,11 @@ def main():
         time.sleep(3)
         r = rows(data, s["id"])
         assert len(r) == 1 and r[0]["thermal_temp_file"] and r[0]["thermal_note"].startswith("waited"), r
+        t = ts_rows(data, s["id"])[0]
+        assert float(t["thermal_offset_s"]) > 0.3 and abs(float(t["rgb_offset_s"])) < 0.5, t
+        assert t["thermal"].split("/")[-1].startswith(t["rgb"].split("/")[-1].rsplit(".", 1)[0]), t
+        assert t["note"].startswith("waited"), t
+        print("calibration wait: thermal", t["thermal_offset_s"], "s after the unified time, same stem")
         req("POST", f"/api/sessions/{s['id']}/stop")
         req("PUT", "/api/settings", {"thermal": {"probes": [], "roi": None, "alarm_enabled": False}})
         print("thermal options ok:", x["thermal_note"], "| roi", x["thermal_roi_mean_c"], "| probes", x["thermal_probes_c"])
@@ -192,8 +233,47 @@ def main():
         chunks = list((sd / "thermal").rglob("chunk_*.npz"))
         assert len(jpgs) >= 10 and chunks, (len(jpgs), chunks)
         assert (sd / "rgb_frames.csv").exists() and (sd / "thermal_frames.csv").exists()
+        t = ts_rows(data, s["id"])
+        assert len(t) >= 10 and all(x["rgb"].endswith(".jpg") for x in t), t[:2]
+        th = [x for x in t if x["thermal"]]
+        assert th and all(".npz#" in x["thermal"] and abs(float(x["thermal_offset_s"])) <= 1.0 for x in th), t[:3]
+        assert any(x["env"].startswith("env.csv#") for x in t), t[:3]
+        chunk, pos = th[-1]["thermal"].split("#")
+        import numpy as _np
+        z = _np.load(sd.parent / chunk)
+        assert int(pos) < len(z["ts"]), (chunk, pos)
+        print("stream timestamp.csv ok:", th[-1]["rgb"], "|", th[-1]["thermal"], "|", th[-1]["env"])
         print("stream ok:", len(jpgs), "rgb frames,", len(chunks), "thermal chunks",
               [f.name for f in (sd / "thermal").rglob("*.mkv")])
+
+        # Google Drive sync: offline -> nothing uploaded, pending counted; network up -> everything uploaded
+        import socket as _socket
+        drive = data / "fake_drive"
+        sy = wait_for(lambda: (lambda x: x if x["state"] == "offline" and x["pending_files"] > 0 else None)(
+            req("GET", "/api/sync")), what="sync offline with pending files")
+        assert not drive.exists(), "uploaded while offline"
+        net = _socket.socket()
+        net.bind(("127.0.0.1", NET_PORT))
+        net.listen(50)
+        sy = wait_for(lambda: (lambda x: x if x["state"] in ("idle", "pending") and x["uploaded_files"] > 0 and not x["pending_files"] else None)(
+            req("GET", "/api/sync")), t=30, what="sync uploaded")
+        local = sorted(q.relative_to(data / "datasets").as_posix() for q in (data / "datasets").rglob("*")
+                       if q.is_file() and not q.name.startswith("."))
+        remote = {q.relative_to(drive).as_posix() for q in drive.rglob("*") if q.is_file()}
+        young = [q for q in local if q not in remote]
+        assert not [q for q in young if not q.endswith(".mkv")], young[:5]
+        assert not any(n.startswith(".tmp") for n in remote)
+        s = req("POST", "/api/sessions", {"name": "synced", "mode": "snapshot"})
+        req("POST", f"/api/sessions/{s['id']}/capture")
+        time.sleep(1.5)
+        req("POST", "/api/sync/run")
+        new = wait_for(lambda: ts_rows(data, s["id"]) and (drive / s["id"] / "timestamp.csv").exists()
+                       and (drive / s["id"] / ts_rows(data, s["id"])[0]["env"]).exists(), what="new capture uploaded")
+        req("POST", f"/api/sessions/{s['id']}/stop")
+        net.close()
+        sy = wait_for(lambda: (lambda x: x if x["state"] == "offline" else None)(req("GET", "/api/sync")),
+                      what="offline again")
+        print(f"drive sync ok: {sy['uploaded_files']} files uploaded, offline detection ok")
 
         # failover: hard kill during an interval session, restart, expect resume
         s = req("POST", "/api/sessions", {"name": "failover", "mode": "interval", "interval_s": 0.5})

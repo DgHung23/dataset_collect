@@ -117,6 +117,13 @@ DEFAULTS: dict[str, Any] = {
     "ui": {
         "preview_fps": 10,
     },
+    "sync": {                        # Google Drive upload of the whole dataset folder (app/sync.py)
+        "enabled": True,
+        "interval_min": 5,           # upload round every N minutes while online (and right when the network is back)
+        "bwlimit": "",               # rclone bandwidth limit, e.g. "2M" (bytes/s), empty = unlimited
+        "min_age_s": 30,             # binary files modified more recently are still being written: next round
+        "transfers": 4,              # parallel uploads
+    },
 }
 
 
@@ -165,6 +172,17 @@ def sanitize_thermal(t: dict) -> dict:
     return t
 
 
+def sanitize_sync(t: dict) -> dict:
+    t = dict(t)
+    t["enabled"] = bool(t.get("enabled"))
+    t["interval_min"] = _num(t.get("interval_min"), 1, 1440, 5)
+    t["min_age_s"] = _num(t.get("min_age_s"), 5, 3600, 30, int)
+    t["transfers"] = _num(t.get("transfers"), 1, 16, 4, int)
+    bw = str(t.get("bwlimit") or "").strip().upper()
+    t["bwlimit"] = bw if bw and bw[0].isdigit() and all(c.isdigit() or c in ".KMG" for c in bw) else ""
+    return t
+
+
 class Settings:
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -172,6 +190,7 @@ class Settings:
         stored = read_json(SETTINGS_FILE, {}) or {}
         self._data = deep_merge(DEFAULTS, stored)
         self._data["thermal"] = sanitize_thermal(self._data["thermal"])
+        self._data["sync"] = sanitize_sync(self._data["sync"])
         # env vars fill in blanks the UI has never set
         if not self._data["notify"].get("smtp_user") and os.environ.get("SMTP_USER"):
             self._data["notify"]["smtp_user"] = os.environ["SMTP_USER"]
@@ -194,6 +213,7 @@ class Settings:
             if isinstance(clean.get("rgb", {}).get("controls"), dict):
                 self._data["rgb"]["controls"] = dict(clean["rgb"]["controls"])
             self._data["thermal"] = sanitize_thermal(self._data["thermal"])
+            self._data["sync"] = sanitize_sync(self._data["sync"])
             atomic_write_json(SETTINGS_FILE, self._data)
             new = copy.deepcopy(self._data)
         changed = [k for k in new if new.get(k) != old.get(k)]

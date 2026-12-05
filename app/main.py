@@ -23,6 +23,7 @@ from .devices.rgb import list_video_devices
 from .notifier import notifier
 from . import dataset
 from .recorder import Recorder, SessionError
+from .sync import sync
 from .timefmt import file_stamp
 from .util import dir_size_bytes, disk_free_gb, mkdirs, now_iso, own_tree, parse_iso
 
@@ -53,6 +54,7 @@ async def lifespan(_app: FastAPI):
     own_tree(config.LOG_DIR)
     devices.start()
     recorder.load_existing()
+    sync.start()
     notifier.notify("Service started",
                     f"The dataset collection service started at {now_iso()}.\n"
                     "If you did not restart it yourself, it recovered from a crash or a server reboot; "
@@ -60,6 +62,7 @@ async def lifespan(_app: FastAPI):
                     key="service-start", level="info")
     yield
     log.info("shutting down")
+    sync.stop()
     recorder.shutdown()
     devices.stop()
 
@@ -118,6 +121,7 @@ def status():
         "sessions": [s.summary() for s in recorder.active()],
         "mail_configured": notifier.configured(),
         "thermal_alarm": devices.alarm,
+        "sync": sync.status(),
     }
 
 
@@ -234,6 +238,29 @@ def notify_test():
     if not ok:
         raise HTTPException(400, msg)
     return {"ok": True, "detail": msg}
+
+
+# ------------------------------------------------------------- drive sync
+@app.get("/api/sync")
+def sync_status():
+    return sync.status()
+
+
+@app.post("/api/sync/run")
+def sync_run(full: bool = False):
+    sync.run_now(full=full)
+    return sync.status()
+
+
+@app.post("/api/sync/token")
+def sync_token(body: dict = Body(...)):
+    """Connect the Drive account: body.token = output of `rclone authorize "drive"`."""
+    try:
+        about = sync.install_token(str(body.get("token", "")), str(body.get("client_id", "")),
+                                   str(body.get("client_secret", "")))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True, "quota": about}
 
 
 @app.get("/api/notifications")

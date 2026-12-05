@@ -24,16 +24,50 @@ a continuous `env.csv` log, choice of image formats, sync tolerance, and "requir
 
 ```
 data/datasets/<YYYYmmdd_HHMMSS_name>/
-  session.json      config + state
-  manifest.csv      one row per capture: files, per-source timestamps and skew, thermal stats, env values, missing sources
-  env.csv           temperature / humidity log
+  timestamp.csv     one row per capture: unified time + path of the rgb / thermal / env data
+  manifest.csv      one row per capture: all files, per-source timestamps and skew, thermal stats, env values
+  env.csv           continuous temperature / humidity log
   events.log        start/stop, device problems, resumes
-  rgb/000001.jpg
-  thermal/000001_temp.npy   (float32 °C, 90x120)
-  thermal/000001_raw.npy    (uint16 raw Y16)
-  thermal/000001_color.png
+  session.json      config + state
+  README.txt        time conventions and file description of this session
+  rgb/<YYYY-mm-dd>/<stem>.jpg
+  thermal/<YYYY-mm-dd>/<stem>_temp.npy   (float32 °C, 90x120)   + _raw.npy (uint16 Y16), _color.png, optional .tif/.csv
+  env/<YYYY-mm-dd>/<stem>.json           temperature_c, humidity_pct, sensor time
   stream/...        (stream mode) rgb_frames.csv, thermal_frames.csv, chunk_*.npz, seg_*.mkv
 ```
+
+`stem = <index>_<YYYY-mm-dd_HH-MM-SS.mmm>` is the **unified capture time**: the moment the RGB image and the
+temperature/humidity reading are taken. If the thermal camera is in a shutter calibration at that moment (image frozen
+for ~3 s), the thermal frame is taken as soon as the calibration is over (policy `wait`), but it keeps the capture's
+stem and time. `timestamp.csv` records how far each source really was from the unified time:
+
+```
+index,timestamp,unix_ts,rgb,thermal,env,rgb_offset_s,thermal_offset_s,env_offset_s,missing,note
+12,2026-12-05T08:00:00.013+07:00,1796432400.013,rgb/2026-12-05/000012_2026-12-05_08-00-00.013.jpg,thermal/2026-12-05/000012_2026-12-05_08-00-00.013_temp.npy,env/2026-12-05/000012_2026-12-05_08-00-00.013.json,0.021,3.412,-0.870,,waited for calibration (3.4s)
+```
+
+In stream mode, `timestamp.csv` has one row per RGB frame, with `file#n` references: frame *n* of a video segment
+or `.npz` chunk, and `env.csv#n` for data row *n* of `env.csv`. Sessions recorded before `timestamp.csv` existed
+get it (and the env files) rebuilt from `manifest.csv` when the service starts.
+
+## Google Drive upload
+
+Everything under `data/datasets` is uploaded to **My Drive/fruit_collect** (`DRIVE_REMOTE=gdrive:fruit_collect`)
+by [rclone](https://rclone.org) inside the container, **only while the network is up**. The server records offline (no
+internet at night), and as soon as `www.googleapis.com` is reachable again it uploads everything recorded meanwhile, then
+runs a round every *N* minutes. Uploads are copy-only: nothing on Drive is ever deleted, and local deletions are not mirrored.
+A local ledger (`data/sync_state.sqlite`) remembers what is already on Drive. Growing CSV/log files are uploaded again
+when they change, and video segments wait until they are finished.
+Status, pending files, the last error and Drive quota are shown in the top bar chip **☁ Drive** and in ⚙ System settings.
+An e-mail is sent when uploads keep failing while the network is up, or when the Google authorization expires.
+
+One-time authorization (Google does not accept an app password for Drive; it needs OAuth):
+
+1. On any PC with a browser, run `rclone authorize "drive"` and log in with the Google account that should hold the data.
+2. Paste everything it prints into ⚙ → *Google Drive* → *Kết nối / đổi tài khoản Google*.
+   The token is stored only on the server in `data/rclone/rclone.conf` (chmod 600, git-ignored, never uploaded).
+
+Mails that cannot be sent while offline are kept and delivered when the network is back (for up to 24 h).
 
 Each session can be downloaded as a ZIP from the web UI.
 

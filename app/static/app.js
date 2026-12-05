@@ -71,6 +71,7 @@ async function refresh() {
   $("#clock").textContent = `${fmtDate(Date.now() / 1000)} · ${fmtClock(Date.now() / 1000)}`;
   if (cfgDev) $("#cfgpanel-dot").className = `dot ${s.devices[cfgDev].state}`;
   renderChips(s); renderDevices(s); renderEnv(s); renderThermal(s); renderActive(s.sessions);
+  if ($("#drawer-system").classList.contains("on")) renderSyncStatus(s.sync);
 }
 function renderChips(s) {
   const d = s.devices;
@@ -80,7 +81,63 @@ function renderChips(s) {
     `<span class="chip"><span class="dot ${run ? "running" : "stopped"}"></span>${run} phiên đang ghi</span>` +
     `<span class="chip" title="${esc(s.disk.path)}">Đĩa trống ${s.disk.free_gb} GB</span>` +
     (s.mail_configured ? `<span class="chip">✉ email bật</span>` : `<span class="chip" title="Cấu hình trong ⚙">✉ chưa cấu hình</span>`) +
+    syncChip(s.sync) +
     (s.simulate ? `<span class="chip"><span class="dot connecting"></span>MÔ PHỎNG</span>` : "");
+}
+
+// ------------------------------------------------------------ drive sync
+const SYNC_VI = {
+  idle: "đã đồng bộ", pending: "chờ tải lên", uploading: "đang tải lên", offline: "không có mạng – đang chờ",
+  disabled: "đã tắt", not_configured: "chưa kết nối tài khoản", auth_error: "cần cấp quyền lại", error: "lỗi – sẽ thử lại",
+  no_rclone: "thiếu rclone", starting: "đang khởi động",
+};
+const SYNC_DOT = {
+  idle: "online", pending: "connecting", uploading: "running", offline: "stopped", disabled: "disabled",
+  not_configured: "error", auth_error: "error", error: "error", no_rclone: "error", starting: "connecting",
+};
+function syncText(y) {
+  let t = SYNC_VI[y.state] || y.state;
+  if (y.state === "uploading" && y.progress) t += ` ${y.progress.files_done}/${y.progress.files_total}`;
+  else if (y.pending_files) t += ` · ${y.pending_files} file`;
+  return t;
+}
+function syncChip(y) {
+  if (!y) return "";
+  const tip = `Google Drive (${y.remote}) – ${SYNC_VI[y.state] || y.state}` +
+    (y.last_ok ? `\nĐồng bộ thành công lần cuối: ${y.last_ok.replace("T", " ").slice(0, 19)}` : "") +
+    (y.last_error ? `\nLỗi gần nhất: ${y.last_error}` : "") + "\nNhấp để xem chi tiết / cấu hình";
+  return `<span class="chip clickable" title="${esc(tip)}" onclick="openDrawer('system')"><span class="dot ${SYNC_DOT[y.state] || "connecting"}"></span>☁ Drive: ${esc(syncText(y))}</span>`;
+}
+const isoShort = (v) => v ? v.replace("T", " ").slice(0, 19) : "-";
+function renderSyncStatus(y) {
+  const box = $("#sync-status");
+  if (!box || !y) return;
+  const kv = (k, v) => `<div><small>${k}</small>${v}</div>`;
+  const q = y.quota && y.quota.total ? `${fmtBytes(y.quota.free ?? (y.quota.total - y.quota.used))} trống / ${fmtBytes(y.quota.total)}` : "-";
+  const pr = y.progress;
+  box.innerHTML = `<div class="sync-state"><span class="dot ${SYNC_DOT[y.state] || "connecting"}"></span><b>${esc(syncText(y))}</b>
+      <span class="muted">→ ${esc(y.remote)}</span></div>
+    ${pr ? `<div class="sync-bar"><i style="width:${pr.files_total ? Math.round(100 * pr.files_done / pr.files_total) : 0}%"></i></div>
+      <small class="muted">${pr.files_done}/${pr.files_total} file · ${fmtBytes(pr.bytes)} · ${fmtBytes(pr.speed)}/s</small>` : ""}
+    <div class="kv">${kv("Mạng (Google)", y.online == null ? "-" : y.online ? "có mạng" : `mất mạng từ ${isoShort(y.offline_since).slice(11)}`)}
+      ${kv("Chờ tải lên", `${y.pending_files} file · ${fmtBytes(y.pending_bytes)}${y.young_files ? ` (+${y.young_files} video đang ghi)` : ""}`)}
+      ${kv("Đã tải lên", `${y.uploaded_files} file · ${fmtBytes(y.uploaded_bytes)}`)}
+      ${kv("Thành công lần cuối", isoShort(y.last_ok))}${kv("Lần tới", isoShort(y.next_run).slice(11) || "-")}
+      ${kv("Dung lượng Drive", q)}</div>
+    ${y.last_error ? `<p class="msg err">Lỗi gần nhất: ${esc(y.last_error)}</p>` : ""}
+    ${y.state === "not_configured" || y.state === "auth_error" ? `<p class="msg err">Chưa có quyền truy cập Google Drive – kết nối tài khoản bên dưới.</p>` : ""}`;
+}
+async function syncRun(full = false) {
+  try { renderSyncStatus(await api(`/api/sync/run${full ? "?full=true" : ""}`, { method: "POST" })); toast(full ? "Đang so sánh lại toàn bộ với Drive" : "Đang đồng bộ"); }
+  catch (e) { toast(e.message, true); }
+}
+async function syncToken() {
+  const m = $("#sync-msg"); m.className = "msg"; m.textContent = "Đang kiểm tra với Google Drive...";
+  try {
+    const r = await api("/api/sync/token", { method: "POST", body: { token: $("#sync-token").value, client_id: $("#sync-cid").value, client_secret: $("#sync-csec").value } });
+    $("#sync-token").value = "";
+    m.className = "msg ok"; m.textContent = "Đã kết nối" + (r.quota && r.quota.total ? ` · Drive trống ${fmtBytes(r.quota.free)}` : "");
+  } catch (e) { m.className = "msg err"; m.textContent = e.message; }
 }
 function renderDevices(s) {
   for (const n of ["rgb", "thermal", "env"]) {
@@ -857,12 +914,33 @@ async function renderSystem() {
     F("number", "watchdog", "exit_on_hang_s", "Thread treo sau (s) → khởi động lại dịch vụ", { min: 30 }),
     F("number", "ui", "preview_fps", "FPS xem trực tiếp", { min: 1, max: 30 }),
   ];
+  const sync = [
+    F("toggle", "sync", "enabled", "Tự động tải lên Google Drive"),
+    F("number", "sync", "interval_min", "Chu kỳ tải lên khi có mạng (phút)", { min: 1, max: 1440 }),
+    F("text", "sync", "bwlimit", "Giới hạn băng thông", { ph: "trống = không giới hạn, vd 2M" }),
+    F("number", "sync", "transfers", "Số file tải song song", { min: 1, max: 16 }),
+    F("number", "sync", "min_age_s", "Video: chờ ghi xong (giây không đổi)", { min: 5 }),
+  ];
   const box = $("#system-form");
   box.innerHTML = group("Email (Gmail app password)", notify,
     `<div class="cfg-foot" style="margin-top:10px"><button class="sm" onclick="testMail()">Gửi email thử</button><span id="mail-msg" class="msg"></span></div>`,
     S.notify.password_set ? "App password đã cấu hình trong .env trên server." : "⚠ Chưa có SMTP_PASSWORD trong .env trên server.") +
+    group("Đồng bộ Google Drive", sync, `<div id="sync-status" class="sync-box"></div>
+      <div class="cfg-foot"><button class="sm" onclick="syncRun()">Đồng bộ ngay</button>
+        <button class="sm ghost" onclick="syncRun(true)" data-tip="Quên danh sách file đã tải và so sánh lại từng file với Drive (dùng khi đã xoá/sửa file trên Drive). Không tải lại file đã giống nhau.">So sánh lại toàn bộ</button></div>
+      <details class="sync-auth"><summary>Kết nối / đổi tài khoản Google</summary>
+        <ol><li>Trên máy tính có trình duyệt, cài <a href="https://rclone.org/downloads/" target="_blank" rel="noopener">rclone</a> và chạy: <code>rclone authorize "drive"</code></li>
+          <li>Đăng nhập tài khoản Google sẽ chứa dữ liệu, bấm Cho phép.</li>
+          <li>Dán toàn bộ đoạn rclone in ra (từ <code>{</code> đến <code>}</code>) vào ô dưới.</li></ol>
+        <textarea id="sync-token" rows="3" placeholder='{"access_token":"...","refresh_token":"...","expiry":"..."}'></textarea>
+        <div class="row2"><input id="sync-cid" placeholder="client_id (tuỳ chọn)"><input id="sync-csec" placeholder="client_secret (tuỳ chọn)"></div>
+        <div class="cfg-foot"><button class="sm primary" onclick="syncToken()">Lưu & kiểm tra</button><span id="sync-msg" class="msg"></span></div>
+      </details>`,
+    "Tự tải toàn bộ dữ liệu lên Drive khi có mạng; mất mạng (ban đêm) vẫn ghi bình thường, có mạng lại sẽ tự tải bù. Chỉ thêm/cập nhật, không bao giờ xoá trên Drive.") +
     group("Lưu trữ, watchdog, giao diện", other) + `<div class="cfg-foot"><span class="saved-flag saved"></span></div>`;
-  bindFields(box, [...notify, ...other], (f, v) => {
+  renderSyncStatus(ST && ST.sync);
+  try { renderSyncStatus(await api("/api/sync")); } catch { /* optional */ }
+  bindFields(box, [...notify, ...sync, ...other], (f, v) => {
     if (f.key === "recipients") v = String(v).split(/[,;]/).map((x) => x.trim()).filter(Boolean);
     patchSetting(f.sec, f.key, v);
   });
@@ -924,6 +1002,7 @@ function renderDetail() {
       <div class="spacer"></div>${sessionButtons(x)}
       <a class="btn sm" href="/api/sessions/${enc}/download.zip">⤓ ZIP toàn bộ</a>
       <a class="btn sm ghost" href="/api/sessions/${enc}/file/README.txt" target="_blank">README</a>
+      <a class="btn sm ghost" href="/api/sessions/${enc}/file/timestamp.csv" target="_blank" data-tip="Thời gian thống nhất + đường dẫn dữ liệu RGB / nhiệt / môi trường của từng lần chụp">timestamp.csv</a>
       ${c.mode !== "stream" ? `<a class="btn sm ghost" href="/api/sessions/${enc}/file/manifest.csv" target="_blank">manifest.csv</a>` : ""}
       ${active ? "" : `<button class="sm danger ghost" onclick="delSession('${esc(id)}')">Xoá</button>`}</div>
     <div class="muted" style="font-size:12px">${esc(id)}${c.notes ? " · " + esc(c.notes) : ""}</div>
@@ -1313,4 +1392,5 @@ function applyFormTips() {
   window.addEventListener("resize", () => { drawEnv(); drawTimeline(); drawThermalChart(); });
   const m = location.hash.match(/cfg-(rgb|thermal|env)/);   // deep link: #cfg-thermal opens that panel
   if (m) setTimeout(() => openCfg(m[1]), 500);
+  if (location.hash === "#system") setTimeout(() => openDrawer("system"), 300);   // e.g. link in the sync mail
 })();

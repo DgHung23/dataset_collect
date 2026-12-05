@@ -181,7 +181,7 @@ def export_plan(sess, start: float | None, end: float | None) -> list[tuple[str,
         if (root / fixed).exists():
             plan.append((fixed, root / fixed))
     files: dict[str, None] = {}
-    csvs = [root / "manifest.csv", root / "env.csv"] + sorted((root / "stream").glob("*.csv"))
+    csvs = [root / "timestamp.csv", root / "manifest.csv", root / "env.csv"] + sorted((root / "stream").glob("*.csv"))
     for cp in csvs:
         if not cp.exists():
             continue
