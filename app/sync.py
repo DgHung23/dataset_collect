@@ -32,7 +32,7 @@ from pathlib import Path
 
 from . import config
 from .notifier import notifier
-from .util import mkdirs, now_iso
+from .util import mkdirs, now_iso, own
 
 log = logging.getLogger(__name__)
 
@@ -190,6 +190,7 @@ class DriveSync:
     def _open_db(self) -> sqlite3.Connection:
         mkdirs(config.DATA_DIR)
         db = sqlite3.connect(DB_PATH)
+        own(DB_PATH)                       # host user can read / back it up (the token stays root-only)
         db.execute("CREATE TABLE IF NOT EXISTS files(dir TEXT, name TEXT, size INTEGER, mtime INTEGER, at REAL,"
                    " PRIMARY KEY(dir, name))")
         db.execute("CREATE TABLE IF NOT EXISTS dirs(dir TEXT PRIMARY KEY, mtime INTEGER)")
