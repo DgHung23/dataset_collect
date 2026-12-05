@@ -36,10 +36,10 @@ from .util import mkdirs, now_iso
 
 log = logging.getLogger(__name__)
 
-RCLONE = shlex.split(os.environ.get("RCLONE_BIN", "rclone"), posix=os.name != "nt")   # tests: a fake
+RCLONE = shlex.split(os.environ.get("SYNC_RCLONE_BIN", "rclone"), posix=os.name != "nt")   # tests: a fake
 REMOTE = os.environ.get("DRIVE_REMOTE", "gdrive:fruit_collect")
 CONF_DIR = config.DATA_DIR / "rclone"
-CONF = Path(os.environ.get("RCLONE_CONFIG", CONF_DIR / "rclone.conf"))
+CONF = Path(os.environ.get("SYNC_RCLONE_CONFIG", CONF_DIR / "rclone.conf"))
 CHECK_HOST = os.environ.get("SYNC_CHECK_HOST", "www.googleapis.com:443")
 POLL_S = float(os.environ.get("SYNC_POLL_S", "30"))      # network check period while offline / idle
 DB_PATH = config.DATA_DIR / "sync_state.sqlite"

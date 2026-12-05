@@ -33,7 +33,7 @@ def req(method, path, body=None, timeout=15):
 def start(data_dir):
     env = dict(os.environ, SIMULATE="1", DATA_DIR=str(data_dir), PYTHONPATH=str(ROOT),
                DRIVE_REMOTE=str(Path(data_dir) / "fake_drive"), SYNC_CHECK_HOST=f"127.0.0.1:{NET_PORT}",
-               SYNC_POLL_S="1", RCLONE_BIN=f"{sys.executable} {ROOT / 'tests' / 'fake_rclone.py'}")
+               SYNC_POLL_S="1", SYNC_RCLONE_BIN=f"{sys.executable} {ROOT / 'tests' / 'fake_rclone.py'}")
     p = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:app", "--port", str(PORT), "--log-level", "warning"],
                          cwd=ROOT, env=env)
     for _ in range(60):
