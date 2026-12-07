@@ -257,3 +257,10 @@ body.cfg-open .side { grid-column: 1 / -1; display: grid !important; grid-templa
 .sync-auth textarea { width: 100%; box-sizing: border-box; font-family: ui-monospace, monospace; font-size: 12px;
   background: var(--card2); color: inherit; border: 1px solid var(--line); border-radius: 6px; padding: 6px; }
 .sync-auth .row2 { display: flex; gap: 6px; margin-top: 6px; } .sync-auth .row2 input { flex: 1; min-width: 0; }
+.sync-verify { margin-top: 8px; font-size: 13px; display: flex; flex-direction: column; gap: 4px; }
+.verify-head { padding: 8px 10px; border-radius: 8px; background: var(--card2); border-left: 3px solid var(--warn); display: flex; flex-direction: column; gap: 2px; }
+.verify-head.ok { border-left-color: var(--ok); }
+.verify-list { max-height: 140px; overflow: auto; font-size: 11px; margin: 4px 0; }
+.verify-table { border-collapse: collapse; font-size: 12px; margin-top: 4px; }
+.verify-table td, .verify-table th { padding: 3px 10px 3px 0; text-align: left; } .verify-table th { color: var(--muted); font-weight: normal; }
+.warn { color: var(--warn); }

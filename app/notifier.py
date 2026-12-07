@@ -35,10 +35,14 @@ class Notifier:
         n = config.settings.get("notify")
         return bool(n.get("enabled") and n.get("smtp_user") and config.SMTP_PASSWORD and n.get("recipients"))
 
-    def notify(self, subject: str, body: str, key: str | None = None, level: str = "info", force: bool = False) -> bool:
-        """Queue a mail. Returns False when it was suppressed by de-duplication."""
+    def notify(self, subject: str, body: str, key: str | None = None, level: str = "info", force: bool = False,
+               category: str | None = None) -> bool:
+        """Queue a mail. Returns False when it was suppressed (de-duplication or category switched off)."""
         n = config.settings.get("notify")
         now = time.time()
+        if category and not (n.get("events") or {}).get(category, True):
+            self._record(level, subject, body, f"not sent (mail type '{category}' is off)")
+            return False
         if key and not force:
             with self._lock:
                 last = self._last_sent.get(key, 0)

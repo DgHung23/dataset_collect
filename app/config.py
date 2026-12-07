@@ -104,7 +104,16 @@ DEFAULTS: dict[str, Any] = {
         "recipients": [r.strip() for r in os.environ.get("MAIL_TO", "").split(",") if r.strip()],
         "device_down_grace_s": 60,   # a device must be down this long before mailing
         "repeat_after_min": 60,      # re-send the same alert at most this often
-        "on_session_events": True,   # start / finish / fail / resume mails
+        # which kinds of mail are sent (each can be switched off in the web UI)
+        "events": {
+            "device": True,          # camera / sensor down, recovered, driver thread hung
+            "session": True,         # session started / completed / stopped
+            "session_problem": True, # session failed, paused (disk), source missing, resumed after a restart
+            "thermal_alarm": True,   # temperature alarm of the thermal camera
+            "disk": True,            # low disk space on the server
+            "service": True,         # service (re)started, e.g. after a reboot
+            "drive": False,          # Google Drive upload problems (off: offline / rate limits are normal)
+        },
     },
     "storage": {
         "min_free_gb": 5.0,          # sessions pause below this
@@ -123,6 +132,7 @@ DEFAULTS: dict[str, Any] = {
         "bwlimit": "",               # rclone bandwidth limit, e.g. "2M" (bytes/s), empty = unlimited
         "min_age_s": 30,             # binary files modified more recently are still being written: next round
         "transfers": 4,              # parallel uploads
+        "live_every_min": 30,        # growing CSV/log files of a running session: re-upload at most this often
     },
 }
 
@@ -178,6 +188,7 @@ def sanitize_sync(t: dict) -> dict:
     t["interval_min"] = _num(t.get("interval_min"), 1, 1440, 5)
     t["min_age_s"] = _num(t.get("min_age_s"), 5, 3600, 30, int)
     t["transfers"] = _num(t.get("transfers"), 1, 16, 4, int)
+    t["live_every_min"] = _num(t.get("live_every_min"), 5, 1440, 30)
     bw = str(t.get("bwlimit") or "").strip().upper()
     t["bwlimit"] = bw if bw and bw[0].isdigit() and all(c.isdigit() or c in ".KMG" for c in bw) else ""
     return t
@@ -191,6 +202,11 @@ class Settings:
         self._data = deep_merge(DEFAULTS, stored)
         self._data["thermal"] = sanitize_thermal(self._data["thermal"])
         self._data["sync"] = sanitize_sync(self._data["sync"])
+        # old setting: "on_session_events" -> events.session
+        old = (stored.get("notify") or {})
+        if "on_session_events" in old and "session" not in (old.get("events") or {}):
+            self._data["notify"]["events"]["session"] = bool(old["on_session_events"])
+        self._data["notify"].pop("on_session_events", None)
         # env vars fill in blanks the UI has never set
         if not self._data["notify"].get("smtp_user") and os.environ.get("SMTP_USER"):
             self._data["notify"]["smtp_user"] = os.environ["SMTP_USER"]

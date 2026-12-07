@@ -89,11 +89,12 @@ function renderChips(s) {
 const SYNC_VI = {
   idle: "đã đồng bộ", pending: "chờ tải lên", uploading: "đang tải lên", offline: "không có mạng – đang chờ",
   disabled: "đã tắt", not_configured: "chưa kết nối tài khoản", auth_error: "cần cấp quyền lại", error: "lỗi – sẽ thử lại",
-  no_rclone: "thiếu rclone", starting: "đang khởi động",
+  no_rclone: "thiếu rclone", starting: "đang khởi động", rate_limited: "Google đang giới hạn tốc độ – sẽ thử lại",
 };
 const SYNC_DOT = {
   idle: "online", pending: "connecting", uploading: "running", offline: "stopped", disabled: "disabled",
   not_configured: "error", auth_error: "error", error: "error", no_rclone: "error", starting: "connecting",
+  rate_limited: "connecting",
 };
 function syncText(y) {
   let t = SYNC_VI[y.state] || y.state;
@@ -120,12 +121,44 @@ function renderSyncStatus(y) {
     ${pr ? `<div class="sync-bar"><i style="width:${pr.files_total ? Math.round(100 * pr.files_done / pr.files_total) : 0}%"></i></div>
       <small class="muted">${pr.files_done}/${pr.files_total} file · ${fmtBytes(pr.bytes)} · ${fmtBytes(pr.speed)}/s</small>` : ""}
     <div class="kv">${kv("Mạng (Google)", y.online == null ? "-" : y.online ? "có mạng" : `mất mạng từ ${isoShort(y.offline_since).slice(11)}`)}
-      ${kv("Chờ tải lên", `${y.pending_files} file · ${fmtBytes(y.pending_bytes)}${y.young_files ? ` (+${y.young_files} video đang ghi)` : ""}`)}
+      ${kv("Chờ tải lên", `${y.pending_files} file · ${fmtBytes(y.pending_bytes)}${y.young_files ? ` (+${y.young_files} file đang ghi dở, tải sau)` : ""}`)}
       ${kv("Đã tải lên", `${y.uploaded_files} file · ${fmtBytes(y.uploaded_bytes)}`)}
       ${kv("Thành công lần cuối", isoShort(y.last_ok))}${kv("Lần tới", isoShort(y.next_run).slice(11) || "-")}
       ${kv("Dung lượng Drive", q)}</div>
     ${y.last_error ? `<p class="msg err">Lỗi gần nhất: ${esc(y.last_error)}</p>` : ""}
-    ${y.state === "not_configured" || y.state === "auth_error" ? `<p class="msg err">Chưa có quyền truy cập Google Drive – kết nối tài khoản bên dưới.</p>` : ""}`;
+    ${y.state === "not_configured" || y.state === "auth_error" ? `<p class="msg err">Chưa có quyền truy cập Google Drive – kết nối tài khoản bên dưới.</p>` : ""}
+    ${y.state === "rate_limited" ? `<p class="msg">Google tạm giới hạn số yêu cầu của OAuth client đang dùng (client chung của rclone rất đông người dùng). Dữ liệu không mất, sẽ tự thử lại sau vài phút. Dùng OAuth client riêng để hết hẳn (xem "Kết nối / đổi tài khoản Google").</p>` : ""}`;
+  renderVerify(y.verify);
+}
+function renderVerify(v) {
+  const box = $("#sync-verify");
+  if (!box) return;
+  if (!v) { box.innerHTML = ""; return; }
+  if (v.running) { box.innerHTML = `<p class="muted">⏳ Đang liệt kê file trên Google Drive và so sánh với server (bắt đầu ${isoShort(v.started).slice(11)})...</p>`; return; }
+  if (v.error) { box.innerHTML = `<p class="msg err">Kiểm tra lỗi (${isoShort(v.finished).slice(11)}): ${esc(v.error)}</p>`; return; }
+  const pct = v.local_files ? (100 * v.synced / v.local_files) : 100;
+  const full = v.synced === v.local_files;
+  const rows = (v.sessions || []).map((x) => `<tr><td>${esc(x.id)}</td><td>${x.synced} / ${x.local}</td>
+      <td>${x.synced === x.local ? "✓" : `<span class="warn">thiếu ${x.local - x.synced}</span>`}</td></tr>`).join("");
+  box.innerHTML = `<div class="verify-head ${full ? "ok" : "warn"}"><b>${full ? "✓ Đã đồng bộ đầy đủ" : "Chưa đồng bộ đủ"}:
+      ${v.synced} / ${v.local_files} file trên Drive (${pct.toFixed(pct >= 99.95 || pct === 0 ? 0 : 1)}%)</b>
+      <small class="muted">kiểm tra lúc ${isoShort(v.finished)} · local ${fmtBytes(v.local_bytes)} · trên Drive ${v.drive_files} file</small></div>
+    ${v.live_older ? `<small class="muted">${v.live_older} file CSV/log đang được ghi tiếp – Drive có bản cũ hơn, sẽ được cập nhật ở lần tải sau.</small><br>` : ""}
+    ${v.missing || v.differ ? `<small>Chưa có trên Drive: ${v.missing + v.differ} file${v.not_yet ? ` – ${v.not_yet} file mới đang chờ lượt tải (bình thường)` : ""}${v.requeued ? ` – <b>${v.requeued} file đã từng tải nhưng không còn trên Drive → đã xếp tải lại ngay</b>` : ""}. Đang tải bù ngay bây giờ.</small>
+      <pre class="mono verify-list">${(v.examples || []).map(esc).join("\n")}${v.missing + v.differ > (v.examples || []).length ? "\n..." : ""}</pre>` : ""}
+    ${v.drive_only ? `<small class="muted">${v.drive_only} file chỉ có trên Drive (đã xoá trên server – Drive vẫn giữ bản sao).</small>` : ""}
+    <table class="verify-table"><tr><th>Phiên</th><th>Đã có trên Drive</th><th></th></tr>${rows}</table>`;
+}
+async function syncVerify() {
+  try {
+    const r = await api("/api/sync/verify", { method: "POST" });
+    if (!r.started) toast("Đang kiểm tra – đợi kết quả");
+    renderSyncStatus(r);
+    const poll = setInterval(async () => {
+      try { const y = await api("/api/sync"); renderSyncStatus(y); if (!y.verify || !y.verify.running) clearInterval(poll); }
+      catch { clearInterval(poll); }
+    }, 2000);
+  } catch (e) { toast(e.message, true); }
 }
 async function syncRun(full = false) {
   try { renderSyncStatus(await api(`/api/sync/run${full ? "?full=true" : ""}`, { method: "POST" })); toast(full ? "Đang so sánh lại toàn bộ với Drive" : "Đang đồng bộ"); }
@@ -905,8 +938,18 @@ async function renderSystem() {
     F("text", "notify", "recipients", "Người nhận (phân cách dấu phẩy)"),
     F("number", "notify", "device_down_grace_s", "Báo thiết bị lỗi sau (giây)", { min: 10 }),
     F("number", "notify", "repeat_after_min", "Lặp lại cảnh báo sau (phút)", { min: 1 }),
-    F("toggle", "notify", "on_session_events", "Báo khi phiên bắt đầu / kết thúc"),
   ];
+  // which kinds of mail are sent; stored in settings.notify.events
+  const ev = S.notify.events || {};
+  const events = [
+    ["device", "Thiết bị mất kết nối / kết nối lại", "Camera RGB, camera nhiệt hoặc TH10S mất kết nối quá thời gian chờ, kết nối lại, hoặc driver bị treo phải khởi động lại dịch vụ."],
+    ["session", "Phiên bắt đầu / hoàn tất / dừng", "Email khi một phiên ghi bắt đầu (kể cả hẹn giờ), hoàn tất điều kiện dừng hoặc bị dừng tay."],
+    ["session_problem", "Sự cố phiên ghi", "Phiên bị lỗi, tạm dừng do hết dung lượng, thiếu một nguồn dữ liệu 3 lần liên tiếp, hoặc tự khôi phục sau khi server khởi động lại."],
+    ["thermal_alarm", "Cảnh báo nhiệt độ (camera nhiệt)", "Vượt ngưỡng cảnh báo cấu hình trong camera nhiệt (cần bật thêm 'Gửi email' trong phần cảnh báo của camera nhiệt)."],
+    ["disk", "Ổ đĩa server sắp đầy", "Dung lượng trống thấp hơn ngưỡng cảnh báo trong phần Lưu trữ."],
+    ["service", "Dịch vụ khởi động", "Dịch vụ vừa chạy lên: sau khi server bật lại, cập nhật, hoặc tự phục hồi sau sự cố."],
+    ["drive", "Lỗi tải lên Google Drive", "Tải lên Drive lỗi liên tục khi có mạng, quyền Google hết hạn, hoặc Drive sắp đầy. Mặc định tắt: mất mạng ban đêm và giới hạn tốc độ của Google là bình thường, dữ liệu sẽ tự tải bù."],
+  ].map(([k, label, tip]) => F("toggle", "notify_events", k, label, { value: ev[k] !== false, tip }));
   const other = [
     F("number", "storage", "min_free_gb", "Tạm dừng phiên khi trống < (GB)", { step: 0.5 }),
     F("number", "storage", "warn_free_gb", "Cảnh báo khi trống < (GB)", { step: 1 }),
@@ -920,16 +963,23 @@ async function renderSystem() {
     F("text", "sync", "bwlimit", "Giới hạn băng thông", { ph: "trống = không giới hạn, vd 2M" }),
     F("number", "sync", "transfers", "Số file tải song song", { min: 1, max: 16 }),
     F("number", "sync", "min_age_s", "Video: chờ ghi xong (giây không đổi)", { min: 5 }),
+    F("number", "sync", "live_every_min", "File CSV/log đang ghi: tải lại mỗi (phút)", { min: 5, max: 1440,
+      tip: "manifest.csv, timestamp.csv, env.csv, events.log của phiên đang chạy lớn dần liên tục; chỉ tải bản mới nhất lên Drive tối đa mỗi N phút để tiết kiệm băng thông. Khi phiên dừng, bản cuối cùng được tải ngay." }),
   ];
   const box = $("#system-form");
   box.innerHTML = group("Email (Gmail app password)", notify,
     `<div class="cfg-foot" style="margin-top:10px"><button class="sm" onclick="testMail()">Gửi email thử</button><span id="mail-msg" class="msg"></span></div>`,
     S.notify.password_set ? "App password đã cấu hình trong .env trên server." : "⚠ Chưa có SMTP_PASSWORD trong .env trên server.") +
+    group("Loại email thông báo", events, "", "Bật / tắt từng loại email. Các sự kiện vẫn được ghi trong lịch sử thông báo bên dưới và events.log của phiên.") +
     group("Đồng bộ Google Drive", sync, `<div id="sync-status" class="sync-box"></div>
       <div class="cfg-foot"><button class="sm" onclick="syncRun()">Đồng bộ ngay</button>
+        <button class="sm primary" onclick="syncVerify()" data-tip="Liệt kê toàn bộ file trên Google Drive và so với file trên server: bao nhiêu / bao nhiêu file đã có trên Drive, theo từng phiên. File thiếu sẽ được tự động tải bù.">Kiểm tra đồng bộ với Drive</button>
         <button class="sm ghost" onclick="syncRun(true)" data-tip="Quên danh sách file đã tải và so sánh lại từng file với Drive (dùng khi đã xoá/sửa file trên Drive). Không tải lại file đã giống nhau.">So sánh lại toàn bộ</button></div>
+      <div id="sync-verify" class="sync-verify"></div>
       <details class="sync-auth"><summary>Kết nối / đổi tài khoản Google</summary>
-        <ol><li>Trên máy tính có trình duyệt, cài <a href="https://rclone.org/downloads/" target="_blank" rel="noopener">rclone</a> và chạy: <code>rclone authorize "drive"</code></li>
+        <ol><li>Trên máy tính có trình duyệt, cài <a href="https://rclone.org/downloads/" target="_blank" rel="noopener">rclone</a> và chạy: <code>rclone authorize "drive"</code>
+            – nên dùng OAuth client riêng: <code>rclone authorize "drive" "CLIENT_ID" "CLIENT_SECRET"</code> và điền client_id / client_secret bên dưới
+            (client dùng chung của rclone hay bị Google giới hạn tốc độ).</li>
           <li>Đăng nhập tài khoản Google sẽ chứa dữ liệu, bấm Cho phép.</li>
           <li>Dán toàn bộ đoạn rclone in ra (từ <code>{</code> đến <code>}</code>) vào ô dưới.</li></ol>
         <textarea id="sync-token" rows="3" placeholder='{"access_token":"...","refresh_token":"...","expiry":"..."}'></textarea>
@@ -940,7 +990,11 @@ async function renderSystem() {
     group("Lưu trữ, watchdog, giao diện", other) + `<div class="cfg-foot"><span class="saved-flag saved"></span></div>`;
   renderSyncStatus(ST && ST.sync);
   try { renderSyncStatus(await api("/api/sync")); } catch { /* optional */ }
-  bindFields(box, [...notify, ...sync, ...other], (f, v) => {
+  bindFields(box, [...notify, ...events, ...sync, ...other], (f, v) => {
+    if (f.sec === "notify_events") {
+      S.notify.events = { ...(S.notify.events || {}), [f.key]: v };
+      return patchSetting("notify", "events", { ...S.notify.events });
+    }
     if (f.key === "recipients") v = String(v).split(/[,;]/).map((x) => x.trim()).filter(Boolean);
     patchSetting(f.sec, f.key, v);
   });
@@ -1296,7 +1350,6 @@ const TIPS = {
   "notify.recipients": "Các địa chỉ nhận email, cách nhau bởi dấu phẩy.",
   "notify.device_down_grace_s": "Thiết bị phải mất kết nối liên tục bấy nhiêu giây mới gửi email (tránh báo khi rút cắm nhanh).",
   "notify.repeat_after_min": "Cùng một cảnh báo chỉ gửi lại sau khoảng thời gian này.",
-  "notify.on_session_events": "Gửi email khi phiên bắt đầu, kết thúc, lỗi hoặc tự khôi phục.",
   "storage.min_free_gb": "Khi dung lượng trống dưới mức này, các phiên tự tạm dừng để không làm đầy ổ đĩa.",
   "storage.warn_free_gb": "Gửi email cảnh báo khi dung lượng trống dưới mức này.",
   "watchdog.stale_s": "Thiết bị báo trực tuyến nhưng không có dữ liệu mới trong bấy nhiêu giây thì tự kết nối lại.",

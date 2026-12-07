@@ -23,6 +23,7 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -46,6 +47,12 @@ DB_PATH = config.DATA_DIR / "sync_state.sqlite"
 # written in place over minutes (video segments): wait until unmodified for min_age_s. Everything else is
 # either written atomically (images, npy, npz, json) or a small growing text file that is simply re-uploaded
 IN_PLACE_EXT = {".mkv", ".avi", ".mp4"}
+# growing text files (manifest.csv, timestamp.csv, env.csv, events.log, *_frames.csv ...): uploaded from a
+# snapshot copy (a file that grows during the upload fails rclone's size check), and while they keep growing
+# re-uploaded at most every live_every_min minutes
+TEXT_EXT = {".csv", ".log", ".txt", ".json"}
+STAGE = CONF_DIR / "stage"
+RATE_WORDS = ("quota exceeded", "ratelimitexceeded", "userratelimitexceeded", "rate limit", "too many requests")
 DAY_DIR = re.compile(r"^(\d{4}-\d{2}-\d{2}|\d{2})$")     # per-day / per-hour data folders
 BATCH = 2000
 
@@ -86,8 +93,9 @@ class DriveSync:
             "offline_since": None, "last_online": None, "pending_files": 0, "pending_bytes": 0, "young_files": 0,
             "uploaded_files": 0, "uploaded_bytes": 0, "last_scan": None, "last_sync_start": None,
             "last_sync_end": None, "last_ok": None, "last_error": "", "failures": 0, "progress": None,
-            "next_run": None, "quota": None,
+            "next_run": None, "quota": None, "verify": None,
         }
+        self._verify_lock = threading.Lock()
 
     # ------------------------------------------------------------------ api
     def start(self) -> None:
@@ -113,6 +121,94 @@ class DriveSync:
         self._force = True
         self._full = self._full or full
         self._wake.set()
+
+    def verify(self) -> bool:
+        """Compare the local dataset folder with what is really on Drive (background). False if running."""
+        if not self.configured():
+            raise ValueError("Google Drive is not connected yet")
+        if not self._verify_lock.acquire(blocking=False):
+            return False
+        self._set(verify={"running": True, "started": now_iso()})
+        threading.Thread(target=self._verify_run, name="drive-verify", daemon=True).start()
+        return True
+
+    def _verify_run(self) -> None:
+        res: dict = {"running": False}
+        try:
+            res.update(self._verify())
+        except Exception as e:  # report to the UI
+            log.warning("drive verify failed: %s", e)
+            res["error"] = str(e)[:500]
+        finally:
+            res["finished"] = now_iso()
+            with self._lock:
+                res["started"] = (self.st.get("verify") or {}).get("started")
+                self.st["verify"] = res
+            self._verify_lock.release()
+
+    def _verify(self) -> dict:
+        root = config.DATASET_DIR
+        local: dict[str, int] = {}
+        for dirpath, _dirs, files in os.walk(root):
+            rel = Path(dirpath).relative_to(root).as_posix()
+            rel = "" if rel == "." else rel
+            for fn in files:
+                if fn.startswith("."):
+                    continue
+                try:
+                    local[f"{rel}/{fn}" if rel else fn] = os.path.getsize(os.path.join(dirpath, fn))
+                except OSError:
+                    pass
+        r = subprocess.run(self._rclone_base() + [
+            "lsjson", REMOTE, "-R", "--files-only", "--no-mimetype", "--no-modtime", "--fast-list",
+            "--contimeout", "20s", "--timeout", "120s", "--retries", "3"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3600)
+        if r.returncode != 0:
+            if "directory not found" not in r.stderr.lower():
+                raise RuntimeError(_last_line(r.stderr) or f"rclone exit code {r.returncode}")
+            remote: dict[str, int] = {}
+        else:
+            remote = {e["Path"]: int(e.get("Size", -1)) for e in json.loads(r.stdout or "[]")}
+        synced = live_older = 0
+        missing: list[str] = []
+        differ: list[str] = []
+        sessions: dict[str, list[int]] = {}
+        for rel, size in sorted(local.items()):
+            ses = sessions.setdefault(rel.split("/", 1)[0] if "/" in rel else "(root)", [0, 0])
+            ses[0] += 1
+            rs = remote.get(rel)
+            if rs == size:
+                synced += 1
+                ses[1] += 1
+            elif rs is None:
+                missing.append(rel)
+            elif os.path.splitext(rel)[1].lower() in TEXT_EXT:
+                live_older += 1                       # growing log: Drive has an older version, updated later
+                ses[1] += 1
+            else:
+                differ.append(rel)
+        # files the ledger believed uploaded but Drive does not have (deleted / changed on Drive):
+        # forget them -> uploaded again. The others are simply new and wait for their upload round.
+        requeue: list[str] = []
+        if missing or differ:
+            db = sqlite3.connect(DB_PATH, timeout=30)
+            try:
+                for x in missing + differ:
+                    d, n = x.rsplit("/", 1) if "/" in x else ("", x)
+                    if db.execute("SELECT 1 FROM files WHERE dir=? AND name=?", (d, n)).fetchone():
+                        requeue.append(x)
+                        db.execute("DELETE FROM files WHERE dir=? AND name=?", (d, n))
+                        db.execute("DELETE FROM dirs WHERE dir=?", (d,))
+                db.commit()
+            finally:
+                db.close()
+            self.run_now()
+        return {"local_files": len(local), "local_bytes": sum(local.values()), "synced": synced + live_older,
+                "live_older": live_older, "missing": len(missing), "differ": len(differ),
+                "drive_only": len(set(remote) - set(local)), "drive_files": len(remote),
+                "examples": (missing + differ)[:20], "requeued": len(requeue),
+                "not_yet": len(missing) + len(differ) - len(requeue),
+                "sessions": [{"id": k, "local": v[0], "synced": v[1]} for k, v in sorted(sessions.items())]}
 
     def configured(self) -> bool:
         if _is_local_remote():
@@ -256,15 +352,21 @@ class DriveSync:
                     self._force = False
                     ok = self._round(db, cfg, online)
                     interval = max(1.0, float(cfg.get("interval_min", 5))) * 60
-                    fails = self.st["failures"]
-                    next_run = time.time() + (interval if ok else min(1800.0, 60.0 * 2 ** min(fails, 5)))
+                    fails, rl = self.st["failures"], int(self.st.get("rate_limited") or 0)
+                    if ok:
+                        wait = interval
+                    elif rl:                          # throttled by Google: back off 5, 10, 20, 30 min
+                        wait = min(1800.0, 300.0 * 2 ** min(rl - 1, 3))
+                    else:
+                        wait = min(1800.0, 60.0 * 2 ** min(fails, 5))
+                    next_run = time.time() + wait
                     self._set(next_run=now_iso(next_run))
                 if online and time.time() - last_about > 3600:
                     last_about = time.time()
                     self._check_quota()
                 if not online:
                     self._set(state="offline", progress=None)
-                elif self.st["state"] not in ("error", "auth_error"):
+                elif self.st["state"] not in ("error", "auth_error", "rate_limited"):
                     self._set(state="pending" if self.st["pending_files"] or self.st["young_files"] else "idle")
                 self._sleep(min(POLL_S, max(1.0, next_run - time.time())))
         finally:
@@ -283,10 +385,10 @@ class DriveSync:
             notifier.notify("Google Drive almost full",
                             f"Only {free / 1e9:.1f} GB left on the Drive account used for the dataset upload.\n"
                             "New data keeps being recorded locally, but uploads will fail once Drive is full.",
-                            key="drive-quota", level="warning")
+                            key="drive-quota", level="warning", category="drive")
 
     # ----------------------------------------------------------- one round
-    def _scan(self, db: sqlite3.Connection, min_age: float):
+    def _scan(self, db: sqlite3.Connection, min_age: float, live_every: float = 1800.0):
         """Files that are not on Drive in their current version -> [(dir, name, size, mtime_ns)]."""
         root = config.DATASET_DIR
         done_dirs = dict(db.execute("SELECT dir, mtime FROM dirs"))
@@ -312,18 +414,25 @@ class DriveSync:
             is_day = bool(rel) and bool(DAY_DIR.match(rel.rsplit("/", 1)[-1]))
             if is_day and done_dirs.get(rel) == dm:
                 continue                              # unchanged since it was completely uploaded
-            known = {n: (s, m) for n, s, m in db.execute("SELECT name, size, mtime FROM files WHERE dir=?", (rel,))}
+            known = {n: (s, m, at) for n, s, m, at in
+                     db.execute("SELECT name, size, mtime, at FROM files WHERE dir=?", (rel,))}
             has_young = False
             for e in files:
                 try:
                     st = e.stat(follow_symlinks=False)
                 except OSError:
                     continue
-                if known.get(e.name) == (st.st_size, st.st_mtime_ns):
+                k = known.get(e.name)
+                if k and (k[0], k[1]) == (st.st_size, st.st_mtime_ns):
                     continue
-                if os.path.splitext(e.name)[1].lower() in IN_PLACE_EXT and now - st.st_mtime < min_age:
+                ext = os.path.splitext(e.name)[1].lower()
+                if ext in IN_PLACE_EXT and now - st.st_mtime < min_age:
                     young += 1                        # e.g. a video segment still being recorded
                     has_young = True
+                    continue
+                if (ext in TEXT_EXT and not is_day and k and now - (k[2] or 0) < live_every
+                        and now - st.st_mtime < 600):
+                    young += 1                        # growing log uploaded recently: again later
                     continue
                 pending.append((rel, e.name, st.st_size, st.st_mtime_ns))
             if is_day:
@@ -332,7 +441,8 @@ class DriveSync:
 
     def _round(self, db: sqlite3.Connection, cfg: dict, online: bool) -> bool:
         t0 = time.time()
-        pending, young, day_dirs = self._scan(db, float(cfg.get("min_age_s", 30)))
+        pending, young, day_dirs = self._scan(db, float(cfg.get("min_age_s", 30)),
+                                              float(cfg.get("live_every_min", 30)) * 60)
         self._set(pending_files=len(pending), pending_bytes=sum(p[2] for p in pending), young_files=young,
                   last_scan=now_iso(), scan_s=round(time.time() - t0, 2))
         if not online:
@@ -345,11 +455,16 @@ class DriveSync:
         log.info("drive sync: uploading %d files (%.1f MB)", len(pending), sum(p[2] for p in pending) / 1e6)
         done: set[tuple[str, str]] = set()
         ok = True
-        for i in range(0, len(pending), BATCH):
+        live = [p for p in pending if os.path.splitext(p[1])[1].lower() in TEXT_EXT and not DAY_DIR.match(p[0].rsplit("/", 1)[-1])]
+        live_set = set(live)
+        rest = [p for p in pending if p not in live_set]
+        batches = [(rest[i:i + BATCH], config.DATASET_DIR) for i in range(0, len(rest), BATCH)]
+        if live:
+            batches.append((live, self._stage(live)))
+        for batch, src in batches:
             if self._stop.is_set() or not config.settings.get("sync").get("enabled"):
                 break                                 # service stopping / sync switched off: not a failure
-            batch = pending[i:i + BATCH]
-            ok, got = self._copy(batch, cfg, len(done), len(pending))
+            ok, got = self._copy(batch, cfg, len(done), len(pending), src)
             now = time.time()
             rows = [(d, n, s, m, now) for (d, n, s, m) in batch if (d, n) in got]
             db.executemany("INSERT OR REPLACE INTO files(dir, name, size, mtime, at) VALUES (?,?,?,?,?)", rows)
@@ -362,6 +477,7 @@ class DriveSync:
                 self.st["pending_files"], self.st["pending_bytes"] = len(left), sum(p[2] for p in left)
             if not ok:
                 break
+        shutil.rmtree(STAGE, ignore_errors=True)
         self._mark_dirs(db, day_dirs, {(d, n) for (d, n, _s, _m) in pending if (d, n) not in done})
         self._set(last_sync_end=now_iso(), progress=None)
         if ok and len(done) < len(pending):
@@ -380,13 +496,27 @@ class DriveSync:
         db.executemany("INSERT OR REPLACE INTO dirs(dir, mtime) VALUES (?,?)", rows)
         db.commit()
 
-    def _copy(self, batch: list, cfg: dict, done_before: int, total: int) -> tuple[bool, set]:
+    def _stage(self, items: list) -> Path:
+        """Snapshot growing text files, so each upload sees one consistent size."""
+        shutil.rmtree(STAGE, ignore_errors=True)
+        for d, n, size, _m in items:
+            dst = STAGE / d / n
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with open(config.DATASET_DIR / d / n, "rb") as f, open(dst, "wb") as out:
+                    out.write(f.read(size))         # exactly the size the ledger will record
+            except OSError:
+                pass
+        return STAGE
+
+    def _copy(self, batch: list, cfg: dict, done_before: int, total: int,
+              src: Path | None = None) -> tuple[bool, set]:
         """One rclone copy of a list of files. Returns (exit ok, {(dir, name) copied})."""
         mkdirs(CONF_DIR)
         lst = CONF_DIR / "files-from.txt"
         lst.write_text("\n".join(f"{d}/{n}" if d else n for d, n, _s, _m in batch) + "\n", encoding="utf-8")
         cmd = self._rclone_base() + [
-            "copy", str(config.DATASET_DIR), REMOTE, "--files-from-raw", str(lst),
+            "copy", str(src or config.DATASET_DIR), REMOTE, "--files-from-raw", str(lst),
             "--use-json-log", "--log-level", "INFO", "--stats", "5s", "--stats-log-level", "NOTICE",
             "--transfers", str(int(cfg.get("transfers", 4))), "--checkers", "8",
             "--retries", "2", "--low-level-retries", "5", "--contimeout", "20s", "--timeout", "120s",
@@ -433,17 +563,23 @@ class DriveSync:
     def _ok(self) -> None:
         with self._lock:
             had = self.st["failures"]
-            self.st.update(failures=0, last_ok=now_iso(), last_error="", state="idle")
+            self.st.update(failures=0, last_ok=now_iso(), last_error="", state="idle", rate_limited=0)
         if had and self._mailed:
             notifier.clear_key("drive-sync")
             notifier.notify("Google Drive upload working again", "Uploads to Google Drive succeed again.",
-                            key="drive-sync-ok", level="info")
+                            key="drive-sync-ok", level="info", category="drive")
             self._mailed = False
 
     def _fail(self) -> None:
         with self._lock:
+            err = self.st["last_error"]
+            if any(k in err.lower() for k in RATE_WORDS):
+                # Google throttles the OAuth client (rclone's shared one is busy): wait, not an error
+                self.st["rate_limited"] = int(self.st.get("rate_limited") or 0) + 1
+                self.st["state"] = "rate_limited"
+                return
             self.st["failures"] += 1
-            fails, err = self.st["failures"], self.st["last_error"]
+            fails = self.st["failures"]
             auth = any(k in err.lower() for k in ("invalid_grant", "unauthorized", "token", "oauth"))
             self.st["state"] = "auth_error" if auth else "error"
         # offline at night is normal; mail only when Google is reachable and uploads still fail
@@ -453,7 +589,7 @@ class DriveSync:
             self._mailed = notifier.notify("Google Drive upload failing",
                                            f"{what}\nLast error: {err}\nFailures in a row: {fails}\n"
                                            "Recording continues; files wait locally and are uploaded later.",
-                                           key="drive-sync", level="warning") or self._mailed
+                                           key="drive-sync", level="warning", category="drive") or self._mailed
 
 
 def _last_line(text: str) -> str:

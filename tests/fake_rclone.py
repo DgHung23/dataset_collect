@@ -18,6 +18,18 @@ def main(argv):
     if "about" in args:
         print(json.dumps({"total": 15e9, "used": 1e9, "free": 14e9}))
         return 0
+    if "lsjson" in args:
+        dst = args[args.index("lsjson") + 1]
+        out = []
+        for root, _d, files in os.walk(dst):
+            for fn in files:
+                full = os.path.join(root, fn)
+                out.append({"Path": os.path.relpath(full, dst).replace(os.sep, "/"), "Size": os.path.getsize(full)})
+        if not os.path.isdir(dst):
+            sys.stderr.write("directory not found\n")
+            return 3
+        print(json.dumps(out))
+        return 0
     if "copy" not in args:
         return 2
     i = args.index("copy")

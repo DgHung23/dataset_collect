@@ -67,6 +67,26 @@ One-time authorization (Google does not accept an app password for Drive; it nee
 2. Paste everything it prints into ⚙ → *Google Drive* → *Kết nối / đổi tài khoản Google*.
    The token is stored only on the server in `data/rclone/rclone.conf` (chmod 600, git-ignored, never uploaded).
 
+3. Recommended: use your own OAuth client instead of rclone's shared one, which Google often throttles
+   (`403 Quota exceeded ... Requests per minute`): Google Cloud Console → new project → enable *Google Drive API* →
+   OAuth consent screen (External, **publish to production**, otherwise tokens expire after 7 days) → Credentials →
+   *OAuth client ID* of type *Desktop app*. Then run `rclone authorize "drive" "CLIENT_ID" "CLIENT_SECRET"` and paste the
+   token together with the client id / secret in the web UI.
+
+When Google throttles requests, the state shows *rate limited*, and uploads retry after 5–30 minutes. This is not
+counted as an error. Growing files of a running session (`manifest.csv`, `timestamp.csv`, `env.csv`, `events.log`) are
+uploaded from a snapshot copy, at most every `live_every_min` minutes.
+
+**Kiểm tra đồng bộ với Drive** (⚙ → Google Drive) lists everything on Drive and compares it with the server:
+*synced / local files*, in total and per session. Files that were uploaded once but are no longer on Drive are
+queued to be uploaded again.
+
+## Mail types
+
+⚙ → *Loại email thông báo* switches each kind of mail on or off: device down/recovered, session start/end, session
+problems (failed, paused, missing source, resumed after a restart), thermal alarm, low disk, service started, and Google
+Drive upload problems. Drive mails are **off** by default, because being offline at night and Google rate limits are
+normal and the data is uploaded later anyway.
 Mails that cannot be sent while offline are kept and delivered when the network is back (for up to 24 h).
 
 Each session can be downloaded as a ZIP from the web UI.

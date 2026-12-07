@@ -59,7 +59,7 @@ async def lifespan(_app: FastAPI):
                     f"The dataset collection service started at {now_iso()}.\n"
                     "If you did not restart it yourself, it recovered from a crash or a server reboot; "
                     "interrupted sessions were resumed automatically.",
-                    key="service-start", level="info")
+                    key="service-start", level="info", category="service")
     yield
     log.info("shutting down")
     sync.stop()
@@ -250,6 +250,16 @@ def sync_status():
 def sync_run(full: bool = False):
     sync.run_now(full=full)
     return sync.status()
+
+
+@app.post("/api/sync/verify")
+def sync_verify():
+    """Compare local files with Drive in the background; result in /api/sync -> verify."""
+    try:
+        started = sync.verify()
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"started": started, **sync.status()}
 
 
 @app.post("/api/sync/token")

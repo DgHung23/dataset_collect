@@ -1417,15 +1417,15 @@ class Recorder:
         return [s for s in self.sessions.values() if s.state.get("status") in ACTIVE]
 
     def session_mail(self, s: Session, kind: str, text: str, level: str = "info") -> None:
-        if not config.settings.get("notify").get("on_session_events", True) and level == "info":
-            return
+        cat = "session" if kind in ("started", "completed", "stopped") else "session_problem"
         st = s.state
         body = (f"{text}\n\nSession: {s.id}\nName: {s.cfg.get('name')}  Label: {s.cfg.get('label')}\n"
                 f"Mode: {s.cfg['mode']}  Status: {st.get('status')}\n"
                 f"Captures: {st.get('captures', 0)} (partial {st.get('partial_captures', 0)}, "
                 f"failed {st.get('failed_captures', 0)})\nFolder: {s.path}\n")
         notifier.notify(f"Session {s.cfg.get('name') or s.id}: {kind}", body,
-                        key=f"session-{s.id}-{kind}", level=level, force=kind in ("started", "completed", "resumed"))
+                        key=f"session-{s.id}-{kind}", level=level, force=kind in ("started", "completed", "resumed"),
+                        category=cat)
 
     def shutdown(self) -> None:
         for s in list(self.sessions.values()):

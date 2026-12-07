@@ -270,6 +270,27 @@ def main():
         new = wait_for(lambda: ts_rows(data, s["id"]) and (drive / s["id"] / "timestamp.csv").exists()
                        and (drive / s["id"] / ts_rows(data, s["id"])[0]["env"]).exists(), what="new capture uploaded")
         req("POST", f"/api/sessions/{s['id']}/stop")
+        # verify against Drive: counts per session, a file deleted on Drive is found and uploaded again
+        def verified():
+            v = req("GET", "/api/sync")["verify"]
+            return v if v and not v.get("running") else None
+        assert req("POST", "/api/sync/verify")["started"]
+        v = wait_for(verified, t=30, what="verify result")
+        assert not v.get("error") and v["local_files"] > 50 and v["sessions"], v
+        assert v["local_files"] - v["synced"] <= sum(1 for q in young if q.endswith(".mkv")) + 1, v
+        gone = drive / s["id"] / ts_rows(data, s["id"])[0]["rgb"]
+        gone.unlink()
+        assert req("POST", "/api/sync/verify")["started"]
+        v = wait_for(verified, t=30, what="verify result 2")
+        assert v["missing"] >= 1 and v["requeued"] >= 1 and any(e.endswith(gone.name) for e in v["examples"]), v
+        wait_for(lambda: gone.exists(), t=20, what="missing file uploaded again")
+        print(f"drive verify ok: {v['synced']}/{v['local_files']} synced, deleted file re-uploaded")
+        # mail categories: Drive mails off by default, switchable
+        assert req("GET", "/api/settings")["notify"]["events"] == {"device": True, "session": True, "session_problem": True,
+                                                                  "thermal_alarm": True, "disk": True, "service": True,
+                                                                  "drive": False}
+        assert req("PUT", "/api/settings", {"notify": {"events": {"drive": True}}})["notify"]["events"]["drive"] is True
+        req("PUT", "/api/settings", {"notify": {"events": {"drive": False}}})
         net.close()
         sy = wait_for(lambda: (lambda x: x if x["state"] == "offline" else None)(req("GET", "/api/sync")),
                       what="offline again")

@@ -206,7 +206,8 @@ class DeviceManager:
             if hang > 0 and hb_age > hang:
                 msg = f"{LABELS[name]} worker thread hung for {hb_age:.0f}s - restarting service"
                 log.critical(msg)
-                notifier.notify("Service restart: device thread hung", msg, key=f"hang-{name}", level="error", force=True)
+                notifier.notify("Service restart: device thread hung", msg, key=f"hang-{name}", level="error", force=True,
+                                category="device")
                 time.sleep(3)  # give the mail queue a moment
                 os._exit(3)    # Docker 'restart: unless-stopped' brings us back
             if w.state == "online":
@@ -215,7 +216,7 @@ class DeviceManager:
                     notifier.clear_key(f"down-{name}")
                     notifier.notify(f"{LABELS[name]} recovered",
                                     f"{LABELS[name]} is back online at {now_iso()}.\nInfo: {w.info}",
-                                    key=f"up-{name}", level="info", force=True)
+                                    key=f"up-{name}", level="info", force=True, category="device")
                 continue
             down_for = time.time() - (w.down_since or time.time())
             if down_for >= grace and not self._alerted.get(name):
@@ -227,7 +228,7 @@ class DeviceManager:
                     f"The service keeps retrying automatically (reconnect attempts so far: {w.errors}).\n"
                     f"Running sessions continue with the remaining devices unless they require all sources.\n"
                     "Check the USB cable / power of the device.",
-                    key=f"down-{name}", level="error")
+                    key=f"down-{name}", level="error", category="device")
 
     def _check_disk(self) -> None:
         st = config.settings.get("storage")
@@ -236,7 +237,7 @@ class DeviceManager:
             notifier.notify("Low disk space",
                             f"Only {free:.1f} GB free on the dataset volume ({config.DATASET_DIR}).\n"
                             f"Sessions pause automatically below {st.get('min_free_gb')} GB.",
-                            key="disk-low", level="warning")
+                            key="disk-low", level="warning", category="disk")
 
     # ----------------------------------------------------- thermal history / alarm
     def _sample_thermal(self) -> None:
@@ -290,7 +291,7 @@ class DeviceManager:
             self._emit(msg, "warning")
             if cfg.get("alarm_email", True):
                 notifier.notify(f"Thermal alarm ({kind})", f"{msg}\nTime: {now_iso()}\nAmbient: {meta.get('ambient_c')} °C",
-                                key="thermal-alarm", level="warning")
+                                key="thermal-alarm", level="warning", category="thermal_alarm")
             self.alarm = {"active": True, "kind": kind, "source": src, "value": v, "limit": lim, "since": time.time()}
         elif kind:
             a["value"] = v
