@@ -33,6 +33,7 @@ import csv
 import io
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -119,6 +120,16 @@ DEFAULT_SESSION: dict[str, Any] = {
 
 class SessionError(ValueError):
     pass
+
+
+_SERVICE_T0 = time.monotonic()
+
+
+def next_slot(anchor: float, interval: float, t: float) -> float:
+    """First grid time anchor + k*interval (k >= 0) that is >= t."""
+    if interval <= 0 or t <= anchor:
+        return anchor
+    return anchor + math.ceil((t - anchor) / interval - 1e-9) * interval
 
 
 def validate_config(raw: dict) -> dict:
@@ -440,7 +451,13 @@ class Session:
         mode = self.cfg["mode"]
         interval = float(self.cfg["interval_s"])
         last_cap = parse_iso(self.state.get("last_capture_at"))
-        next_due = (last_cap + interval) if (last_cap and mode != "snapshot") else time.time()
+        # captures sit on a fixed grid start_at + k*interval (e.g. 17:50, 17:55 ...): a scheduled start,
+        # a restart, a pause or an outage never shifts the grid, missed slots are simply skipped
+        anchor = parse_iso(self.cfg.get("start_at")) or self.state.get("t0_unix") or time.time()
+        if last_cap and mode != "snapshot":
+            next_due = next_slot(anchor, interval, last_cap + 1e-3)
+        else:
+            next_due = max(anchor, time.time()) if self.cfg.get("start_at") else time.time()
         active_clock = [0.0]
         burst_id = int(self.state.get("bursts", 0))
         while not self._stop_req.is_set():
@@ -467,6 +484,18 @@ class Session:
                 self._wake.wait(min(0.5, next_due - now))
                 self._wake.clear()
                 continue
+            late = now - next_due
+            if interval > 0 and late > min(60.0, max(2.0, interval / 2)):
+                # this slot is long gone (service restarted, paused, device busy): wait for the next one
+                nxt = next_slot(anchor, interval, now)
+                missed = int(round((nxt - next_due) / interval))
+                if late > 10.0 and missed > 0:
+                    self.event(f"{missed} scheduled capture(s) were missed (paused, restarted or busy); "
+                               f"next capture at the planned time {now_iso(nxt)}", "warning")
+                next_due = nxt
+                with self._lock:
+                    self.state["next_capture_at"] = now_iso(next_due)
+                continue
             if mode == "interval":
                 self._capture_set(trigger="interval")
             else:  # burst
@@ -487,13 +516,8 @@ class Session:
                     self.event("completed: single burst done")
                     self.mgr.session_mail(self, "completed", "Single burst captured.")
                     break
-            # schedule from the planned time (no drift); skip missed slots after an outage
+            # schedule from the planned time (no drift); late slots are skipped at the top of the loop
             next_due += interval
-            if next_due < time.time() - interval:
-                missed = int((time.time() - next_due) // interval)
-                if missed > 0:
-                    self.event(f"{missed} scheduled capture(s) were missed (service/device was busy or down)", "warning")
-                next_due = time.time() + interval
             with self._lock:
                 self.state["next_capture_at"] = now_iso(next_due)
 
@@ -564,11 +588,28 @@ class Session:
         else:
             self.event("shutter before capture timed out", "warning")
 
+    def _wait_devices(self, srcs: list[str]) -> None:
+        """Right after the service (re)started, devices are still connecting: give them up to 90 s
+        (and at most a third of the interval) instead of saving the first capture without them."""
+        if time.monotonic() - _SERVICE_T0 > 180:
+            return
+        limit = min(90.0, max(0.0, float(self.cfg.get("interval_s") or 0) / 3))
+        deadline = time.time() + limit
+        t0 = time.time()
+        while time.time() < deadline and not self._stop_req.is_set():
+            pending = [s for s in srcs if self.dev[s].state == "connecting"]
+            if not pending:
+                break
+            time.sleep(0.2)
+        if time.time() - t0 > 1:
+            self.event(f"waited {time.time() - t0:.0f} s for devices to come online after a restart")
+
     def _capture_set(self, trigger: str, burst: tuple[int, int] | None = None) -> None:
         srcs = [s for s in GRAB_ORDER if self.cfg["sources"].get(s)]
         retries = max(0, int(self.cfg.get("retries", 3)))
         got: dict[str, Any] = {}
         self._notes = {}
+        self._wait_devices(srcs)
         if "thermal" in srcs and self.cfg.get("thermal_shutter_before") and (not burst or burst[1] == 1):
             self._shutter_before()
         # the capture's unified time: RGB + env are taken right now, thermal may come a few seconds
