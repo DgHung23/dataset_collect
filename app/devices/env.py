@@ -140,6 +140,8 @@ class FakeEnvWorker(EnvWorker):
         self._next = 0.0
 
     def _query(self, cfg):
+        if (config.DATA_DIR / "sim_fail_env").exists():   # tests: simulate an unplugged sensor
+            raise DeviceError("simulated failure")
         t = time.time()
         return round(27 + 2 * math.sin(t / 600), 1), round(70 + 5 * math.cos(t / 900), 1)
 

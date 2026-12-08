@@ -335,12 +335,21 @@ class Session:
         """Delete the newest capture (files + manifest row) and capture again."""
         if self.cfg["mode"] == "stream":
             raise SessionError("retake is not available in stream mode")
+        self._drop_last("retake")
+        self.trigger("retake")
+
+    def _drop_last(self, why: str, only_index: int | None = None) -> int | None:
+        """Delete the newest capture (files, manifest and timestamp.csv rows). Returns its index."""
         with self._lock:
             rows = self._read_manifest()
             if not rows:
-                raise SessionError("nothing to retake")
+                if why == "retake":
+                    raise SessionError("nothing to retake")
+                return None
             last = rows[-1]
             idx = int(last["index"])
+            if only_index is not None and idx != only_index:
+                return None
             for col in ("rgb_file", "thermal_temp_file", "thermal_raw_file", "thermal_color_file",
                         "thermal_tiff_file", "thermal_csv_file", "env_file"):
                 if last.get(col):
@@ -356,8 +365,10 @@ class Session:
             except (KeyError, ValueError):
                 self._prev_cap_ts = None
             self.state["captures"] = max(0, int(self.state.get("captures", 0)) - 1)
-            self.event(f"capture #{idx} deleted for retake")
-        self.trigger("retake")
+            if last.get("missing"):
+                self.state["partial_captures"] = max(0, int(self.state.get("partial_captures", 0)) - 1)
+            self.event(f"capture #{idx} deleted for {why}")
+        return idx
 
     # ------------------------------------------------------------- main loop
     def _run_safe(self) -> None:
@@ -451,13 +462,20 @@ class Session:
         mode = self.cfg["mode"]
         interval = float(self.cfg["interval_s"])
         last_cap = parse_iso(self.state.get("last_capture_at"))
-        # captures sit on a fixed grid start_at + k*interval (e.g. 17:50, 17:55 ...): a scheduled start,
-        # a restart, a pause or an outage never shifts the grid, missed slots are simply skipped
-        anchor = parse_iso(self.cfg.get("start_at")) or self.state.get("t0_unix") or time.time()
+        # captures sit on a fixed clock grid like cron: anchor + k*interval, the anchor being start_at or
+        # else local midnight (5 min -> hh:00, hh:05, hh:10 ...). A scheduled start, a restart, a pause
+        # or an outage never shifts the grid; missed slots are skipped, never captured twice.
+        anchor = parse_iso(self.cfg.get("start_at")) or datetime.now().replace(
+            hour=0, minute=0, second=0, microsecond=0).timestamp()
         if last_cap and mode != "snapshot":
             next_due = next_slot(anchor, interval, last_cap + 1e-3)
         else:
-            next_due = max(anchor, time.time()) if self.cfg.get("start_at") else time.time()
+            next_due = next_slot(anchor, interval, time.time())
+        # the shutter calibration (a few seconds) runs just before the slot, so the capture is on time
+        lead = 6.0 if (mode == "interval" and interval >= 15 and self.cfg["sources"].get("thermal")
+                       and self.cfg.get("thermal_shutter_before")) else 0.0
+        pre_done = None
+        retry = None   # a slot whose capture failed or missed a source, re-done once the devices are back
         active_clock = [0.0]
         burst_id = int(self.state.get("bursts", 0))
         while not self._stop_req.is_set():
@@ -473,14 +491,29 @@ class Session:
             if manual:
                 self._capture_set(trigger=manual)
                 continue
+            if (lead and not ok and self.state["status"] == "scheduled" and pre_done != next_due
+                    and next_due - lead <= time.time() < next_due):
+                self._notes = {}
+                self._shutter_before()      # calibrate before the very first slot too
+                pre_done = next_due
+                continue
             if not ok or mode == "snapshot":
-                self._wake.wait(0.5)
+                start = parse_iso(self.cfg.get("start_at")) if self.state["status"] == "scheduled" else None
+                self._wake.wait(max(0.01, min(0.5, start - time.time())) if start else 0.5)
                 self._wake.clear()
                 continue
             now = time.time()
             if now < next_due:
                 with self._lock:
                     self.state["next_capture_at"] = now_iso(next_due)
+                if retry and self._retry_slot(retry, next_due - lead - 3):
+                    retry = None
+                    continue
+                if lead and pre_done != next_due and now >= next_due - lead:
+                    self._notes = {}
+                    self._shutter_before()
+                    pre_done = next_due
+                    continue
                 self._wake.wait(min(0.5, next_due - now))
                 self._wake.clear()
                 continue
@@ -497,7 +530,12 @@ class Session:
                     self.state["next_capture_at"] = now_iso(next_due)
                 continue
             if mode == "interval":
-                self._capture_set(trigger="interval")
+                res = self._capture_set(trigger="interval", pre_calibrated=pre_done == next_due)
+                retry = None
+                if res is None or res[1]:
+                    retry = {"slot": next_due, "idx": res[0] if res else None,
+                             "missing": res[1] if res else [s for s in GRAB_ORDER if self.cfg["sources"].get(s)],
+                             "after": time.time() + 10}
             else:  # burst
                 burst_id += 1
                 gap = self.cfg["burst_gap_ms"] / 1000.0
@@ -588,6 +626,28 @@ class Session:
         else:
             self.event("shutter before capture timed out", "warning")
 
+    def _retry_slot(self, retry: dict, deadline: float) -> bool:
+        """Capture a failed / partial slot again as soon as its missing devices are online, while
+        there is still time before the next slot. Returns True when the retry is finished (or given up)."""
+        now = time.time()
+        if now > deadline:
+            self.event(f"slot {now_iso(retry['slot'])[11:19]}: devices did not come back before the next "
+                       f"slot, keeping the capture without {', '.join(retry['missing'])}", "warning")
+            return True
+        if now < retry["after"] or any(self.dev[s].state != "online" for s in retry["missing"]):
+            return False
+        if retry["idx"] is not None and self._drop_last("retry", only_index=retry["idx"]) is None:
+            return True                      # something else was captured meanwhile: leave it
+        self._notes = {"retry": f"retry of slot {now_iso(retry['slot'])[11:19]} "
+                                f"(first attempt missing {', '.join(retry['missing'])})"}
+        res = self._capture_set(trigger="retry", keep_notes=True)
+        self.event(f"slot {now_iso(retry['slot'])[11:19]} captured again after "
+                   f"{', '.join(retry['missing'])} came back" + (f" (still missing {', '.join(res[1])})" if res and res[1] else ""))
+        if res is None or res[1]:
+            retry.update(idx=res[0] if res else None, missing=res[1] if res else retry["missing"], after=time.time() + 20)
+            return False
+        return True
+
     def _wait_devices(self, srcs: list[str]) -> None:
         """Right after the service (re)started, devices are still connecting: give them up to 90 s
         (and at most a third of the interval) instead of saving the first capture without them."""
@@ -604,13 +664,18 @@ class Session:
         if time.time() - t0 > 1:
             self.event(f"waited {time.time() - t0:.0f} s for devices to come online after a restart")
 
-    def _capture_set(self, trigger: str, burst: tuple[int, int] | None = None) -> None:
+    def _capture_set(self, trigger: str, burst: tuple[int, int] | None = None, pre_calibrated: bool = False,
+                     keep_notes: bool = False) -> tuple[int, list[str]] | None:
+        """Capture one set. Returns (index, missing sources), or None when nothing was saved."""
         srcs = [s for s in GRAB_ORDER if self.cfg["sources"].get(s)]
         retries = max(0, int(self.cfg.get("retries", 3)))
         got: dict[str, Any] = {}
-        self._notes = {}
+        # the shutter may already have run a few seconds before this slot (its note is kept)
+        self._notes = {k: v for k, v in getattr(self, "_notes", {}).items() if pre_calibrated or keep_notes}
         self._wait_devices(srcs)
-        if "thermal" in srcs and self.cfg.get("thermal_shutter_before") and (not burst or burst[1] == 1):
+        if pre_calibrated:
+            pass
+        elif "thermal" in srcs and self.cfg.get("thermal_shutter_before") and (not burst or burst[1] == 1):
             self._shutter_before()
         # the capture's unified time: RGB + env are taken right now, thermal may come a few seconds
         # later (shutter calibration) but keeps this time in its file name and in timestamp.csv
@@ -635,12 +700,12 @@ class Session:
             with self._lock:
                 self.state["failed_captures"] = int(self.state.get("failed_captures", 0)) + 1
             self.event(f"capture skipped: missing {', '.join(missing)} (require_all)", "warning")
-            return
+            return None
         if not got:
             with self._lock:
                 self.state["failed_captures"] = int(self.state.get("failed_captures", 0)) + 1
             self.event("capture failed: no source delivered data", "warning")
-            return
+            return None
         with self._lock:
             idx = self._next_index
             self._next_index += 1
@@ -651,7 +716,8 @@ class Session:
             self.state["last_index"] = idx
             if missing:
                 self.state["partial_captures"] = int(self.state.get("partial_captures", 0)) + 1
-        self.save(force=False)
+        self.save(force=True)
+        return idx, missing
 
     def _write_capture(self, idx: int, got: dict, t_req: float, trigger: str,
                        burst: tuple[int, int] | None, missing: list[str]) -> dict:
@@ -718,8 +784,9 @@ class Session:
                        thermal_probes_c=";".join(str(v) for v in m.get("probes_c") or []),
                        thermal_ambient_c=m.get("ambient_c", ""), thermal_emissivity=m.get("emissivity", ""),
                        thermal_since_cal_s=_fmt(m.get("since_cal_s")))
-        if self._notes.get("thermal"):
-            row["thermal_note"] = self._notes["thermal"]
+        note = "; ".join(n for n in (self._notes.get("thermal"), self._notes.get("retry")) if n)
+        if note:
+            row["thermal_note"] = note
         if "env" in got:
             s = got["env"]
             rel = f"env/{day}/{stem}.json"
